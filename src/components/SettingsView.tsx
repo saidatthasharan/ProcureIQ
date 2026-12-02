@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   ShieldCheck,
   Cpu,
@@ -7,6 +7,23 @@ import {
 } from 'lucide-react';
 import { ScenarioConfig } from '../types/procurement';
 import { TrustBadge } from './GovernanceUI';
+
+interface BackendHealthSummary {
+  status: 'ok' | 'degraded';
+  phase: string;
+  persistence: {
+    configured: boolean;
+    persistentStorageActive: boolean;
+    mode: string;
+    status: string;
+    message: string;
+    projectHost: string | null;
+  };
+  integrations: {
+    geminiApiConfigured: boolean;
+    s3StorageConfigured: boolean;
+  };
+}
 
 interface SettingsViewProps {
   scenarioConfig: ScenarioConfig;
@@ -26,6 +43,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [ocrThreshold, setOcrThreshold] = useState(85);
   const [gstBaselinePct, setGstBaselinePct] = useState(18);
   const [blockHistoricalRates, setBlockHistoricalRates] = useState(true);
+  const [backendHealth, setBackendHealth] = useState<BackendHealthSummary | null>(null);
+  const [healthError, setHealthError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/health')
+      .then(async (res) => {
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        return (await res.json()) as BackendHealthSummary;
+      })
+      .then((data) => {
+        if (active) {
+          setBackendHealth(data);
+          setHealthError(null);
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          setHealthError(err instanceof Error ? err.message : 'Unable to reach /api/health');
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   return (
     <div className="space-y-5">
@@ -179,9 +223,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
             <div className="p-3 bg-[#FAFAFC] border border-slate-200/90 rounded-md space-y-1">
               <div className="flex items-center justify-between font-semibold text-[#18181B]">
-                <span>2. Multimodal Document Extraction (ILlmDocumentExtractor)</span>
+                <span>2. Backend API & Supabase PostgreSQL Persistence</span>
+                <span
+                  className={`font-mono text-[11px] ${
+                    backendHealth?.persistence.persistentStorageActive
+                      ? 'text-emerald-700'
+                      : 'text-amber-700'
+                  }`}
+                >
+                  {healthError
+                    ? 'API UNREACHABLE'
+                    : backendHealth
+                    ? backendHealth.persistence.status
+                    : 'CHECKING /api/health...'}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-600">
+                {healthError
+                  ? `Backend health probe failed (${healthError}).`
+                  : backendHealth
+                  ? backendHealth.persistence.message
+                  : 'Probing unified Express backend (/api/health) and Supabase database adapter...'}
+              </p>
+            </div>
+
+            <div className="p-3 bg-[#FAFAFC] border border-slate-200/90 rounded-md space-y-1">
+              <div className="flex items-center justify-between font-semibold text-[#18181B]">
+                <span>3. Multimodal Document Extraction (ILlmDocumentExtractor)</span>
                 <span className="font-mono text-[11px] text-[#6161F5]">
-                  PHASE 2 INTEGRATION POINT
+                  {backendHealth?.integrations.geminiApiConfigured
+                    ? 'SERVER KEY CONFIGURED'
+                    : 'PHASE 2 INTEGRATION POINT'}
                 </span>
               </div>
               <p className="text-[11px] text-slate-600">
@@ -191,23 +263,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
             <div className="p-3 bg-[#FAFAFC] border border-slate-200/90 rounded-md space-y-1">
               <div className="flex items-center justify-between font-semibold text-[#18181B]">
-                <span>3. Conversational Analyst (ILlmProcurementAnalyst)</span>
+                <span>4. Conversational Analyst (ILlmProcurementAnalyst)</span>
                 <span className="font-mono text-[11px] text-[#6161F5]">
                   PHASE 2 INTEGRATION POINT
                 </span>
               </div>
               <p className="text-[11px] text-slate-600">
                 Currently uses deterministic dataset computation with explicit Demo Mode labels. Ready to bind to server-side Gemini structured tool-calling over the live quotation state.
-              </p>
-            </div>
-
-            <div className="p-3 bg-[#FAFAFC] border border-slate-200/90 rounded-md space-y-1">
-              <div className="flex items-center justify-between font-semibold text-[#18181B]">
-                <span>4. ERP Purchase Order Connector (SAP Ariba / S4HANA)</span>
-                <span className="font-mono text-[11px] text-slate-500">PLANNED INTEGRATION</span>
-              </div>
-              <p className="text-[11px] text-slate-600">
-                Award approval generates a buyer-verified schedule ready for SAP BAPI_PO_CREATE1 payload export.
               </p>
             </div>
           </div>
