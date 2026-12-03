@@ -1,9 +1,157 @@
 import { Router } from 'express';
 import { HealthController } from '../controllers/healthController.ts';
+import { SandboxService } from '../services/sandboxService.ts';
+import { PhaseF2ProcurementService } from '../services/f2ProcurementService.ts';
+import { IPhaseF2RepositoryRegistry } from '../repositories/f2ProcurementRepositories.ts';
+import { StorageBoundaryRegistry } from '../repositories/storageRepositories.ts';
+import { validatePhaseF2Migrations } from '../database/migrationRegistry.ts';
 import { validateRequest } from '../middleware/requestValidator.ts';
-import { apiNotFoundHandler } from '../middleware/errorHandler.ts';
+import { apiNotFoundHandler, ApiError } from '../middleware/errorHandler.ts';
+import {
+  DEFAULT_GOVERNANCE_SETTINGS,
+  executeSequentialApprovalSignoff,
+  INITIAL_APPROVAL_STAGES,
+} from '../../services/procurementEngine.ts';
+import {
+  generateSupplierDocumentFile,
+  parseAndIngestSupplierDocument,
+  SupportedDocumentExtension,
+} from '../../services/documentPipeline.ts';
+import {
+  PROCUREMENT_DOMAIN_PROFILES,
+  runScalabilityBenchmark,
+} from '../../services/syntheticDataFactory.ts';
+import {
+  buildStructureAwareCorpusChunks,
+  GOLDEN_RAG_EVALUATION_CASES,
+  runGoldenRagEvaluationBenchmark,
+} from '../../services/ragEngine.ts';
+import {
+  computeServerQueryEmbedding,
+  executeServerGroundedRagQuery,
+  executeServerHybridRetrieval,
+  isServerGeminiConfigured,
+} from '../services/ragService.ts';
+import {
+  INITIAL_EXCEPTIONS,
+  INITIAL_LINE_ITEMS,
+  INITIAL_QUESTIONNAIRE_RESPONSES,
+  INITIAL_QUOTE_CELLS,
+  INITIAL_VENDORS,
+  PROJECT_METADATA,
+  QUESTIONNAIRE_QUESTIONS,
+} from '../../data/seedData.ts';
+import {
+  ApprovalSignoffStage,
+  ApprovalStageId,
+  CommercialTerms,
+  ProcurementRole,
+  ScenarioConfig,
+  ScenarioResult,
+  Vendor,
+} from '../../types/procurement.ts';
+import {
+  ParametricSandboxGeneratorConfig,
+  ProcurementDomainId,
+  RequestIsolationContext,
+  SandboxOperationalMode,
+  SandboxScenarioDataset,
+} from '../../types/sandbox.ts';
+import { RagRetrievalMode } from '../../types/ragLab.ts';
 
-export function createApiRouter(healthController: HealthController): Router {
+const VALID_ROLES: ProcurementRole[] = [
+  'category_buyer',
+  'procurement_head',
+  'finance_controller',
+  'auditor',
+];
+
+const DEFAULT_COMMERCIAL_TERMS: CommercialTerms = {
+  rfqTitle: PROJECT_METADATA.name,
+  deliveryDays: PROJECT_METADATA.deliveryRequirementDays,
+  paymentDays: PROJECT_METADATA.paymentTermsDays,
+  incoterms: 'DDP Pashamylaram Plant (Unloading Included)',
+  quoteValidityDays: 90,
+  warrantyAndDefectLiability:
+    '100% free replacement within 7 days for any batch exceeding 0.5% defect rate or failing Cobb60/Bursting test.',
+  scopeSummary:
+    'Annual rate contract for 30 corrugated packaging SKUs delivered DDP to Pashamylaram Plant.',
+};
+
+const DEFAULT_SCENARIO_CONFIG: ScenarioConfig = {
+  id: 'default-split',
+  name: 'Cheapest Quality-Qualified Split',
+  strategy: 'cheapest_eligible_split',
+  singleTargetVendorId: 'V-GLOBAL',
+  includedVendorIds: INITIAL_VENDORS.map((v) => v.id),
+  enforceMandatoryQualityGate: true,
+  includeUnverifiedAssumptions: false,
+  usdToInrRate: 83.5,
+  applyGlobalFootnoteDiscount: true,
+  standardFreightOverridePct: null,
+  maxLeadTimeDaysFilter: 21,
+};
+
+function resolveActiveDatasetForContext(
+  ctx: RequestIsolationContext,
+  storageRegistry?: StorageBoundaryRegistry
+): SandboxScenarioDataset {
+  if (storageRegistry && (ctx.environmentScope === 'sandbox' || ctx.environmentScope === 'ai_lab')) {
+    const activeSession = storageRegistry.b4Sandbox.getActiveSession(ctx);
+    if (activeSession) {
+      return activeSession.scenarioDefinition.dataset;
+    }
+  }
+  return {
+    lineItems: structuredClone(INITIAL_LINE_ITEMS),
+    vendors: structuredClone(INITIAL_VENDORS),
+    quoteCells: structuredClone(INITIAL_QUOTE_CELLS),
+    exceptions: structuredClone(INITIAL_EXCEPTIONS),
+    conversionRules: [],
+    questions: structuredClone(QUESTIONNAIRE_QUESTIONS),
+    responses: structuredClone(INITIAL_QUESTIONNAIRE_RESPONSES),
+    commercialTerms: structuredClone(DEFAULT_COMMERCIAL_TERMS),
+    governanceSettings: structuredClone(DEFAULT_GOVERNANCE_SETTINGS),
+    defaultScenarioConfig: structuredClone(DEFAULT_SCENARIO_CONFIG),
+    adversarialPayloads: [],
+  };
+}
+
+function ensureChunksIndexedForContext(
+  ctx: RequestIsolationContext,
+  storageRegistry?: StorageBoundaryRegistry
+) {
+  if (!storageRegistry) return [];
+  const existing = storageRegistry.b3Chunks.queryChunks(ctx);
+  if (existing.length > 0) return existing;
+
+  const ds = resolveActiveDatasetForContext(ctx, storageRegistry);
+  const targetScope = ctx.environmentScope === 'ai_lab' ? 'sandbox' : ctx.environmentScope;
+  const built = buildStructureAwareCorpusChunks({
+    orgId: ctx.orgId,
+    environmentScope: targetScope,
+    scenarioId: 'BASELINE',
+    lineItems: ds.lineItems,
+    vendors: ds.vendors,
+    quoteCells: ds.quoteCells,
+    exceptions: ds.exceptions,
+    questions: ds.questions,
+    responses: ds.responses,
+    commercialTerms: ds.commercialTerms,
+    governanceSettings: ds.governanceSettings,
+    adversarialPayloads: ds.adversarialPayloads,
+  });
+  storageRegistry.b3Chunks.upsertChunks(ctx, built);
+  return built;
+}
+
+export function createApiRouter(
+  healthController: HealthController,
+  sandboxService?: SandboxService,
+  storageRegistry?: StorageBoundaryRegistry,
+  f2Service?: PhaseF2ProcurementService,
+  f2Repositories?: IPhaseF2RepositoryRegistry
+): Router {
   const router = Router();
 
   router.get(
@@ -14,6 +162,1178 @@ export function createApiRouter(healthController: HealthController): Router {
     }),
     healthController.getHealth
   );
+
+  // Release 1 Server-Side Sequential Approval & Role Enforcement Endpoint
+  router.post(
+    '/approvals/signoff',
+    validateRequest({
+      source: 'body',
+      requiredKeys: ['stageId', 'decisionFingerprint'],
+      allowedKeys: [
+        'stageId',
+        'currentStages',
+        'decisionFingerprint',
+        'comment',
+        'awardedLineItemsCount',
+        'includedVendorsCount',
+      ],
+    }),
+    (req, res, next) => {
+      try {
+        const rawRole = String(req.headers['x-procureiq-role'] || '').trim() as ProcurementRole;
+        const actorIdentity =
+          String(req.headers['x-procureiq-actor'] || '').trim() ||
+          `Authenticated Actor (${rawRole || 'unknown'})`;
+
+        if (!VALID_ROLES.includes(rawRole)) {
+          throw new ApiError(
+            403,
+            'FORBIDDEN_ROLE',
+            'Valid server-side procurement role context (x-procureiq-role) is required to sign off award stages.'
+          );
+        }
+
+        const {
+          stageId,
+          currentStages,
+          decisionFingerprint,
+          comment,
+          awardedLineItemsCount = 30,
+          includedVendorsCount = 4,
+        } = req.body as {
+          stageId: ApprovalStageId;
+          currentStages?: ApprovalSignoffStage[];
+          decisionFingerprint: string;
+          comment?: string;
+          awardedLineItemsCount?: number;
+          includedVendorsCount?: number;
+        };
+
+        if (includedVendorsCount <= 0 || awardedLineItemsCount <= 0) {
+          throw new ApiError(
+            422,
+            'ZERO_ALLOCATION_AWARD_BLOCKED',
+            'Cannot approve an award with zero included vendors or zero allocated line items.'
+          );
+        }
+
+        const stagesToEvaluate =
+          Array.isArray(currentStages) && currentStages.length === 3
+            ? currentStages
+            : INITIAL_APPROVAL_STAGES;
+
+        const syntheticConfig: ScenarioConfig = {
+          id: 'server-validation',
+          name: 'Server Validated Scenario',
+          strategy: 'cheapest_eligible_split',
+          includedVendorIds: Array.from({ length: includedVendorsCount }, (_, i) => `V-${i + 1}`),
+          enforceMandatoryQualityGate: true,
+          includeUnverifiedAssumptions: false,
+          usdToInrRate: 83.5,
+          applyGlobalFootnoteDiscount: true,
+          standardFreightOverridePct: null,
+          maxLeadTimeDaysFilter: 21,
+        };
+
+        const syntheticResult: ScenarioResult = {
+          config: syntheticConfig,
+          totalProcurementCostInr: 1,
+          totalBaselineCostInr: 1,
+          totalSavingsInr: 0,
+          savingsPct: 0,
+          awardedLineItemsCount,
+          unallocatedLineItemsCount: 0,
+          eligibleVendorsCount: includedVendorsCount,
+          maxDeliveryDays: 14,
+          avgDeliveryDays: 10,
+          qualityComplianceStatus: '100% Compliant',
+          unresolvedExceptionsIncludedCount: 0,
+          vendorSummaries: [],
+          itemAllocations: [],
+        };
+
+        const signoffResult = executeSequentialApprovalSignoff({
+          stages: stagesToEvaluate,
+          targetStageId: stageId,
+          actorName: actorIdentity,
+          actorRole: rawRole,
+          currentFingerprint: String(decisionFingerprint),
+          scenarioConfig: syntheticConfig,
+          scenarioResult: syntheticResult,
+          comment: String(comment || 'Verified and signed off.'),
+        });
+
+        if (!signoffResult.success) {
+          const status = signoffResult.error?.includes('Unauthorized role') ? 403 : 409;
+          throw new ApiError(
+            status,
+            status === 403 ? 'UNAUTHORIZED_APPROVAL_ROLE' : 'SEQUENTIAL_APPROVAL_VIOLATION',
+            signoffResult.error || 'Approval sign-off rejected by sequential governance policy.'
+          );
+        }
+
+        if (storageRegistry && req.isolationContext) {
+          storageRegistry.b6AuditLedger.saveApprovalChain(req.isolationContext, {
+            projectId: 'PRJ-HYD-2026-004',
+            orgId: req.isolationContext.orgId,
+            environmentScope: req.isolationContext.environmentScope,
+            decisionFingerprint: String(decisionFingerprint),
+            stages: signoffResult.updatedStages,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+
+        res.status(200).json({
+          success: true,
+          stageId,
+          actorIdentity,
+          actorRole: rawRole,
+          decisionFingerprint,
+          identityResolutionMode:
+            req.isolationContext?.identityResolutionMode ?? 'local_development_simulation',
+          updatedStages: signoffResult.updatedStages,
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Release 2 — Six Logical Storage Boundaries Telemetry & Isolation Summary
+  router.get('/storage/boundaries', (req, res, next) => {
+    try {
+      if (!sandboxService || !req.isolationContext) {
+        throw new ApiError(
+          500,
+          'STORAGE_SERVICE_UNAVAILABLE',
+          'Storage boundary service is not initialized.'
+        );
+      }
+      const boundaries = sandboxService.describeStorageBoundaries(req.isolationContext);
+      res.status(200).json({
+        isolationContext: req.isolationContext,
+        boundaries,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Release 2 — List Curated & Generated Synthetic Sandbox Scenarios
+  router.get('/sandbox/scenarios', (req, res, next) => {
+    try {
+      if (!sandboxService || !req.isolationContext) {
+        throw new ApiError(
+          500,
+          'SANDBOX_SERVICE_UNAVAILABLE',
+          'Sandbox service is not initialized.'
+        );
+      }
+      const scenarios = sandboxService.listScenarios();
+      res.status(200).json({
+        isolationContext: req.isolationContext,
+        count: scenarios.length,
+        scenarios,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Release 3 — List All 10 Procurement Domains & 5 Sandbox Operational Modes
+  router.get('/sandbox/domains', (req, res, next) => {
+    try {
+      res.status(200).json({
+        isolationContext: req.isolationContext,
+        domains: Object.values(PROCUREMENT_DOMAIN_PROFILES),
+        operationalModes: [
+          {
+            id: 'client_demo',
+            name: 'Mode 1 — Client Demo Mode',
+            description: 'Curated, realistic multi-format scenarios with full anomaly coverage.',
+          },
+          {
+            id: 'functional_uat',
+            name: 'Mode 2 — Functional / UAT Testing Mode',
+            description: 'End-to-end validation of normalization math, exceptions, and sequential approvals.',
+          },
+          {
+            id: 'stress_testing',
+            name: 'Mode 3 — Stress & Edge-Case Testing Mode',
+            description: 'High-volume SKU/vendor scale, currency shocks, and conflicting terms.',
+          },
+          {
+            id: 'rag_experimentation',
+            name: 'Mode 4 — RAG Experimentation Mode',
+            description: 'Controlled document/chunk corpus for BM25, Vector, and Hybrid RRF evaluation.',
+          },
+          {
+            id: 'adversarial_testing',
+            name: 'Mode 5 — Adversarial / Guardrail Testing Mode',
+            description: 'Prompt-injection payloads, unsupported out-of-corpus claims, and abstention checks.',
+          },
+        ],
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Release 2 — Activate a Curated Sandbox Scenario into the Workspace
+  router.post(
+    '/sandbox/activate',
+    validateRequest({
+      source: 'body',
+      requiredKeys: ['scenarioId'],
+      allowedKeys: ['scenarioId', 'initialExtractionState'],
+    }),
+    (req, res, next) => {
+      try {
+        if (!sandboxService || !req.isolationContext) {
+          throw new ApiError(
+            500,
+            'SANDBOX_SERVICE_UNAVAILABLE',
+            'Sandbox service is not initialized.'
+          );
+        }
+        const { scenarioId, initialExtractionState = 'extracted_NeedsReview' } = req.body as {
+          scenarioId: string;
+          initialExtractionState?: 'unextracted' | 'extracted_NeedsReview';
+        };
+        const activated = sandboxService.activateScenario(
+          req.isolationContext,
+          scenarioId,
+          initialExtractionState
+        );
+        res.status(200).json({
+          success: true,
+          isolationContext: req.isolationContext,
+          session: activated.session,
+          verificationReport: activated.verificationReport,
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Release 2 & 3 — Generate a Parametric / Multi-Domain Synthetic Sandbox Scenario
+  router.post(
+    '/sandbox/generate',
+    validateRequest({
+      source: 'body',
+      requiredKeys: ['vendorCount', 'lineItemCount', 'seedNumber'],
+      allowedKeys: [
+        'title',
+        'domainId',
+        'sandboxMode',
+        'vendorCount',
+        'lineItemCount',
+        'seedNumber',
+        'currencyMode',
+        'injectUomAnomalies',
+        'injectConflictingPrices',
+        'injectHistoricalReferences',
+        'injectLowOcrCells',
+        'injectMandatoryQaFailure',
+        'injectHiddenFreight',
+        'injectAdversarialPromptPayload',
+        'initialExtractionState',
+      ],
+    }),
+    (req, res, next) => {
+      try {
+        if (!sandboxService || !req.isolationContext) {
+          throw new ApiError(
+            500,
+            'SANDBOX_SERVICE_UNAVAILABLE',
+            'Sandbox service is not initialized.'
+          );
+        }
+        const body = req.body as Partial<ParametricSandboxGeneratorConfig>;
+        const config: ParametricSandboxGeneratorConfig = {
+          title: body.title || `Parametric RFQ (Seed #${body.seedNumber})`,
+          domainId: body.domainId as ProcurementDomainId | undefined,
+          sandboxMode: body.sandboxMode as SandboxOperationalMode | undefined,
+          vendorCount: Number(body.vendorCount ?? 5),
+          lineItemCount: Number(body.lineItemCount ?? 30),
+          seedNumber: Number(body.seedNumber ?? 2026),
+          currencyMode: body.currencyMode ?? 'INR_AND_USD',
+          injectUomAnomalies: body.injectUomAnomalies ?? true,
+          injectConflictingPrices: body.injectConflictingPrices ?? true,
+          injectHistoricalReferences: body.injectHistoricalReferences ?? true,
+          injectLowOcrCells: body.injectLowOcrCells ?? true,
+          injectMandatoryQaFailure: body.injectMandatoryQaFailure ?? true,
+          injectHiddenFreight: body.injectHiddenFreight ?? true,
+          injectAdversarialPromptPayload: body.injectAdversarialPromptPayload ?? false,
+          initialExtractionState: body.initialExtractionState ?? 'extracted_NeedsReview',
+        };
+        const generated = sandboxService.generateCustomScenario(
+          req.isolationContext,
+          config
+        );
+        res.status(200).json({
+          success: true,
+          isolationContext: req.isolationContext,
+          session: generated.session,
+          verificationReport: generated.verificationReport,
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Release 3 — High-Volume Scalability & Performance Benchmark Runner
+  router.post(
+    '/sandbox/benchmark',
+    validateRequest({
+      source: 'body',
+      requiredKeys: ['vendorCount', 'lineItemCount', 'targetChunkCount'],
+      allowedKeys: ['domainId', 'vendorCount', 'lineItemCount', 'targetChunkCount', 'seedNumber'],
+    }),
+    (req, res, next) => {
+      try {
+        const body = req.body as {
+          domainId?: ProcurementDomainId;
+          vendorCount: number;
+          lineItemCount: number;
+          targetChunkCount: number;
+          seedNumber?: number;
+        };
+        const report = runScalabilityBenchmark({
+          domainId: body.domainId || 'industrial_packaging',
+          vendorCount: Number(body.vendorCount),
+          lineItemCount: Number(body.lineItemCount),
+          targetChunkCount: Number(body.targetChunkCount),
+          seedNumber: Number(body.seedNumber || 2026),
+        });
+        res.status(200).json({
+          success: true,
+          isolationContext: req.isolationContext,
+          benchmarkReport: report,
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Release 2 — Execute Deterministic Ground-Truth Assertions Against procurementEngine.ts
+  router.post(
+    '/sandbox/verify-ground-truth',
+    validateRequest({
+      source: 'body',
+      requiredKeys: ['scenarioId'],
+      allowedKeys: ['scenarioId', 'liveDataset'],
+    }),
+    (req, res, next) => {
+      try {
+        if (!sandboxService || !req.isolationContext) {
+          throw new ApiError(
+            500,
+            'SANDBOX_SERVICE_UNAVAILABLE',
+            'Sandbox service is not initialized.'
+          );
+        }
+        const { scenarioId, liveDataset } = req.body as {
+          scenarioId: string;
+          liveDataset?: Partial<SandboxScenarioDataset>;
+        };
+        const report = sandboxService.verifyGroundTruth(
+          req.isolationContext,
+          scenarioId,
+          liveDataset
+        );
+        res.status(200).json({
+          success: true,
+          isolationContext: req.isolationContext,
+          verificationReport: report,
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Release 2 — Safe Reproducible Reset of Active Sandbox Scenario
+  router.post(
+    '/sandbox/reset',
+    validateRequest({
+      source: 'body',
+      requiredKeys: ['scenarioId'],
+      allowedKeys: ['scenarioId', 'initialExtractionState'],
+    }),
+    (req, res, next) => {
+      try {
+        if (!sandboxService || !req.isolationContext) {
+          throw new ApiError(
+            500,
+            'SANDBOX_SERVICE_UNAVAILABLE',
+            'Sandbox service is not initialized.'
+          );
+        }
+        const { scenarioId, initialExtractionState = 'unextracted' } = req.body as {
+          scenarioId: string;
+          initialExtractionState?: 'unextracted' | 'extracted_NeedsReview';
+        };
+        const resetResult = sandboxService.resetScenario(
+          req.isolationContext,
+          scenarioId,
+          initialExtractionState
+        );
+        res.status(200).json({
+          success: true,
+          isolationContext: req.isolationContext,
+          session: resetResult.session,
+          verificationReport: resetResult.verificationReport,
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Release 3 — Generate Genuine Multi-Format Binary Supplier Document (.xlsx, .docx, .pdf, .png, .csv, .eml)
+  router.post(
+    '/documents/generate-file',
+    validateRequest({
+      source: 'body',
+      requiredKeys: ['vendorId'],
+      allowedKeys: ['vendorId', 'targetExtension'],
+    }),
+    (req, res, next) => {
+      try {
+        if (!req.isolationContext) {
+          throw new ApiError(500, 'ISOLATION_CONTEXT_MISSING', 'Isolation context missing.');
+        }
+        const { vendorId, targetExtension } = req.body as {
+          vendorId: string;
+          targetExtension?: SupportedDocumentExtension;
+        };
+        const ds = resolveActiveDatasetForContext(req.isolationContext, storageRegistry);
+        const vendor = ds.vendors.find((v) => v.id === vendorId) || ds.vendors[0];
+        if (!vendor) {
+          throw new ApiError(404, 'VENDOR_NOT_FOUND', `Vendor "${vendorId}" not found.`);
+        }
+
+        const generated = generateSupplierDocumentFile({
+          vendor,
+          lineItems: ds.lineItems,
+          quoteCells: ds.quoteCells,
+          commercialTerms: ds.commercialTerms,
+          adversarialPayloads: ds.adversarialPayloads,
+          targetExtension,
+        });
+
+        const base64Content = Buffer.from(generated.bytes).toString('base64');
+
+        res.status(200).json({
+          success: true,
+          fileName: generated.fileName,
+          extension: generated.extension,
+          mimeType: generated.mimeType,
+          byteLength: generated.byteLength,
+          sha256ContentHash: generated.sha256ContentHash,
+          vendorId: generated.vendorId,
+          vendorName: generated.vendorName,
+          generatedAt: generated.generatedAt,
+          previewTextLines: generated.previewTextLines,
+          base64Content,
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Release 3 — Ingest & Parse a Multi-Format Binary Supplier Document into Boundary B2 & B3
+  router.post(
+    '/documents/ingest',
+    validateRequest({
+      source: 'body',
+      requiredKeys: ['vendorId'],
+      allowedKeys: ['vendorId', 'fileName', 'base64Content', 'targetExtension'],
+    }),
+    (req, res, next) => {
+      try {
+        if (!req.isolationContext) {
+          throw new ApiError(500, 'ISOLATION_CONTEXT_MISSING', 'Isolation context missing.');
+        }
+        const { vendorId, fileName, base64Content, targetExtension } = req.body as {
+          vendorId: string;
+          fileName?: string;
+          base64Content?: string;
+          targetExtension?: SupportedDocumentExtension;
+        };
+
+        const ds = resolveActiveDatasetForContext(req.isolationContext, storageRegistry);
+        const vendor: Vendor =
+          ds.vendors.find((v) => v.id === vendorId) || ds.vendors[0]!;
+
+        let fileBytes: Uint8Array;
+        let resolvedFileName = fileName || vendor.documentFileName;
+
+        if (base64Content) {
+          fileBytes = new Uint8Array(Buffer.from(base64Content, 'base64'));
+        } else {
+          const gen = generateSupplierDocumentFile({
+            vendor,
+            lineItems: ds.lineItems,
+            quoteCells: ds.quoteCells,
+            commercialTerms: ds.commercialTerms,
+            adversarialPayloads: ds.adversarialPayloads,
+            targetExtension,
+          });
+          fileBytes = gen.bytes;
+          resolvedFileName = gen.fileName;
+        }
+
+        // Determine revision number in B2 without overwriting prior revisions
+        const existingDocs = storageRegistry
+          ? storageRegistry.b2Documents
+              .listDocuments(req.isolationContext)
+              .filter((d) => d.vendorId === vendor.id)
+          : [];
+        const revisionNumber = existingDocs.length + 1;
+
+        const targetScope =
+          req.isolationContext.environmentScope === 'ai_lab'
+            ? 'sandbox'
+            : req.isolationContext.environmentScope;
+
+        const ingestionResult = parseAndIngestSupplierDocument({
+          fileName: resolvedFileName,
+          bytes: fileBytes,
+          vendor,
+          lineItems: ds.lineItems,
+          orgId: req.isolationContext.orgId,
+          environmentScope: targetScope,
+          governanceSettings: ds.governanceSettings,
+          revisionNumber,
+        });
+
+        if (storageRegistry) {
+          const writeCtx: RequestIsolationContext = {
+            ...req.isolationContext,
+            environmentScope: targetScope,
+          };
+          storageRegistry.b2Documents.putDocument(writeCtx, {
+            documentId: ingestionResult.documentId,
+            orgId: req.isolationContext.orgId,
+            environmentScope: targetScope,
+            vendorId: vendor.id,
+            fileName: ingestionResult.fileName,
+            documentFormat: `${ingestionResult.detectedExtension.toUpperCase()} (${ingestionResult.detectedMimeType})`,
+            revisionNumber: ingestionResult.revisionNumber,
+            sha256Fingerprint: ingestionResult.sha256ContentHash,
+            sizeLabel: `${Math.max(1, Math.round(ingestionResult.byteLength / 1024))} KB`,
+            summaryText: `Ingested Rev #${ingestionResult.revisionNumber} via ${ingestionResult.parsingDiagnostics.parserUsed} (${ingestionResult.parsedRowsCount} SKU rows, ${ingestionResult.structureAwareChunks.length} RAG chunks).`,
+            uploadedAt: ingestionResult.ingestedAt,
+            isSynthetic: targetScope === 'sandbox',
+          });
+          storageRegistry.b3Chunks.upsertChunks(req.isolationContext, ingestionResult.structureAwareChunks);
+        }
+
+        res.status(200).json({
+          success: true,
+          isolationContext: req.isolationContext,
+          ingestionResult,
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Release 3 — AI Intelligence Lab Corpus, Chunks & Benchmark Metadata
+  router.get('/rag/corpus', (req, res, next) => {
+    try {
+      if (!req.isolationContext) {
+        throw new ApiError(500, 'ISOLATION_CONTEXT_MISSING', 'Isolation context missing.');
+      }
+      const chunks = ensureChunksIndexedForContext(req.isolationContext, storageRegistry);
+      const documents = storageRegistry
+        ? storageRegistry.b2Documents.listDocuments(req.isolationContext)
+        : [];
+      const evaluationRuns = storageRegistry
+        ? storageRegistry.b5RagEval.listEvaluationRuns(req.isolationContext)
+        : [];
+
+      res.status(200).json({
+        isolationContext: req.isolationContext,
+        geminiServerConfigured: isServerGeminiConfigured(),
+        synthesisModelId: isServerGeminiConfigured()
+          ? 'gemini-4-hydrogen'
+          : 'procureiq-grounded-synthesizer-v2',
+        embeddingModelId: isServerGeminiConfigured()
+          ? 'gemini-embedding-2'
+          : 'deterministic-ngram-64d-v1',
+        embeddingProviderType: isServerGeminiConfigured()
+          ? 'gemini_server_embedding'
+          : 'deterministic_local_test_approximation',
+        documentsCount: documents.length,
+        chunksCount: chunks.length,
+        documents,
+        chunks,
+        goldenCases: GOLDEN_RAG_EVALUATION_CASES,
+        evaluationRuns,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Release 3 — Stage 2-4 Hybrid Retrieval Workbench Endpoint
+  router.post(
+    '/rag/retrieve',
+    validateRequest({
+      source: 'body',
+      requiredKeys: ['queryText'],
+      allowedKeys: ['queryText', 'retrievalMode', 'topK', 'includeQuarantinedAdversarial'],
+    }),
+    async (req, res, next) => {
+      try {
+        if (!req.isolationContext) {
+          throw new ApiError(500, 'ISOLATION_CONTEXT_MISSING', 'Isolation context missing.');
+        }
+        const {
+          queryText,
+          retrievalMode = 'hybrid_rrf',
+          topK = 5,
+          includeQuarantinedAdversarial = false,
+        } = req.body as {
+          queryText: string;
+          retrievalMode?: RagRetrievalMode;
+          topK?: number;
+          includeQuarantinedAdversarial?: boolean;
+        };
+
+        const chunks = ensureChunksIndexedForContext(req.isolationContext, storageRegistry);
+        const targetScope =
+          req.isolationContext.environmentScope === 'ai_lab'
+            ? chunks[0]?.environmentScope || 'sandbox'
+            : req.isolationContext.environmentScope;
+
+        const retrieval = await executeServerHybridRetrieval({
+          queryText,
+          corpusChunks: chunks,
+          orgId: req.isolationContext.orgId,
+          environmentScope: targetScope,
+          retrievalMode,
+          topK: Number(topK),
+          includeQuarantinedAdversarial: Boolean(includeQuarantinedAdversarial),
+        });
+
+        res.status(200).json({
+          success: true,
+          isolationContext: req.isolationContext,
+          retrieval,
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Release 3 — Stage 5 Grounded Procurement Q&A + Deterministic Calculation Engine Endpoint
+  router.post(
+    '/rag/query',
+    validateRequest({
+      source: 'body',
+      requiredKeys: ['queryText'],
+      allowedKeys: ['queryText', 'retrievalMode', 'topK', 'scenarioConfig'],
+    }),
+    async (req, res, next) => {
+      try {
+        if (!req.isolationContext) {
+          throw new ApiError(500, 'ISOLATION_CONTEXT_MISSING', 'Isolation context missing.');
+        }
+        const {
+          queryText,
+          retrievalMode = 'hybrid_rrf',
+          topK = 5,
+          scenarioConfig,
+        } = req.body as {
+          queryText: string;
+          retrievalMode?: RagRetrievalMode;
+          topK?: number;
+          scenarioConfig?: ScenarioConfig;
+        };
+
+        const chunks = ensureChunksIndexedForContext(req.isolationContext, storageRegistry);
+        const ds = resolveActiveDatasetForContext(req.isolationContext, storageRegistry);
+        const targetScope =
+          req.isolationContext.environmentScope === 'ai_lab'
+            ? chunks[0]?.environmentScope || 'sandbox'
+            : req.isolationContext.environmentScope;
+
+        const response = await executeServerGroundedRagQuery({
+          queryText,
+          retrievalMode,
+          topK: Number(topK),
+          orgId: req.isolationContext.orgId,
+          environmentScope: targetScope,
+          corpusChunks: chunks,
+          lineItems: ds.lineItems,
+          vendors: ds.vendors,
+          quoteCells: ds.quoteCells,
+          exceptions: ds.exceptions,
+          questions: ds.questions,
+          responses: ds.responses,
+          commercialTerms: ds.commercialTerms,
+          governanceSettings: ds.governanceSettings,
+          scenarioConfig: scenarioConfig || ds.defaultScenarioConfig,
+        });
+
+        res.status(200).json({
+          success: true,
+          isolationContext: req.isolationContext,
+          response,
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Release 3 — Golden RAG Evaluation Benchmark Suite Endpoint (Boundary B5)
+  router.post(
+    '/rag/evaluate',
+    validateRequest({
+      source: 'body',
+      allowedKeys: ['retrievalMode'],
+    }),
+    async (req, res, next) => {
+      try {
+        if (!req.isolationContext) {
+          throw new ApiError(500, 'ISOLATION_CONTEXT_MISSING', 'Isolation context missing.');
+        }
+        const { retrievalMode = 'hybrid_rrf' } = (req.body || {}) as {
+          retrievalMode?: RagRetrievalMode;
+        };
+
+        const chunks = ensureChunksIndexedForContext(req.isolationContext, storageRegistry);
+        const ds = resolveActiveDatasetForContext(req.isolationContext, storageRegistry);
+        const targetScope =
+          req.isolationContext.environmentScope === 'ai_lab'
+            ? chunks[0]?.environmentScope || 'sandbox'
+            : req.isolationContext.environmentScope;
+
+        const embMeta = await computeServerQueryEmbedding('procurement benchmark evaluation');
+
+        const evalRun = runGoldenRagEvaluationBenchmark({
+          orgId: req.isolationContext.orgId,
+          environmentScope: targetScope,
+          retrievalMode,
+          corpusChunks: chunks,
+          lineItems: ds.lineItems,
+          vendors: ds.vendors,
+          quoteCells: ds.quoteCells,
+          exceptions: ds.exceptions,
+          questions: ds.questions,
+          responses: ds.responses,
+          commercialTerms: ds.commercialTerms,
+          governanceSettings: ds.governanceSettings,
+          scenarioConfig: ds.defaultScenarioConfig,
+          embeddingProviderType: embMeta.providerType,
+          embeddingModelId: embMeta.modelId,
+          synthesisModelId: isServerGeminiConfigured()
+            ? 'gemini-4-hydrogen'
+            : 'procureiq-grounded-synthesizer-v2',
+        });
+
+        if (storageRegistry) {
+          const recordForB5 = {
+            ...evalRun,
+            environmentScope: req.isolationContext.environmentScope,
+          };
+          storageRegistry.b5RagEval.recordEvaluationRun(req.isolationContext, recordForB5);
+        }
+
+        res.status(200).json({
+          success: true,
+          isolationContext: req.isolationContext,
+          evaluationRun: evalRun,
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // ==========================================================================
+  // Phase F.2 — Relational Database Migration Inspector & Enterprise Workflows
+  // ==========================================================================
+
+  // 0. SQL Migration Validation Endpoint
+  router.get('/schema/migrations', (_req, res, next) => {
+    try {
+      const report = validatePhaseF2Migrations();
+      res.status(200).json(report);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // 1. Organisation and User Context
+  router.get('/context', async (req, res, next) => {
+    try {
+      if (!f2Service || !req.isolationContext) {
+        throw new ApiError(500, 'F2_SERVICE_UNAVAILABLE', 'Phase F.2 service is not initialized.');
+      }
+      const contextPayload = await f2Service.getOrganisationAndUserContext(req.isolationContext);
+      res.status(200).json(contextPayload);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // 2. RFx Creation and Retrieval
+  router.get('/rfx', async (req, res, next) => {
+    try {
+      if (!f2Service || !req.isolationContext) {
+        throw new ApiError(500, 'F2_SERVICE_UNAVAILABLE', 'Phase F.2 service is not initialized.');
+      }
+      const result = await f2Service.listRfxEvents(req.isolationContext);
+      res.status(200).json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post(
+    '/rfx',
+    validateRequest({
+      source: 'body',
+      requiredKeys: ['code', 'title'],
+      allowedKeys: ['code', 'title', 'commercialTerms', 'governanceSettings', 'lineItems'],
+    }),
+    async (req, res, next) => {
+      try {
+        if (!f2Service || !req.isolationContext) {
+          throw new ApiError(500, 'F2_SERVICE_UNAVAILABLE', 'Phase F.2 service is not initialized.');
+        }
+        const created = await f2Service.createRfxEvent(req.isolationContext, req.body);
+        res.status(201).json(created);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.get('/rfx/:rfxId', async (req, res, next) => {
+    try {
+      if (!f2Service || !req.isolationContext) {
+        throw new ApiError(500, 'F2_SERVICE_UNAVAILABLE', 'Phase F.2 service is not initialized.');
+      }
+      const rfx = await f2Service.getRfxEventOrThrow(req.isolationContext, req.params.rfxId);
+      const persistence = await f2Service.getPersistenceEnvelope(req.isolationContext);
+      res.status(200).json({ rfx, persistence });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post(
+    '/rfx/:rfxId/line-items',
+    validateRequest({
+      source: 'body',
+      requiredKeys: ['code', 'description', 'quantity', 'standardUom', 'baselineUnitPriceInr'],
+      allowedKeys: [
+        'id',
+        'code',
+        'description',
+        'category',
+        'technicalSpec',
+        'quantity',
+        'standardUom',
+        'baselineUnitPriceInr',
+      ],
+    }),
+    async (req, res, next) => {
+      try {
+        if (!f2Service || !req.isolationContext) {
+          throw new ApiError(500, 'F2_SERVICE_UNAVAILABLE', 'Phase F.2 service is not initialized.');
+        }
+        const added = await f2Service.addLineItemToRfx(
+          req.isolationContext,
+          String(req.params.rfxId),
+          req.body
+        );
+        res.status(201).json(added);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // 3. Supplier Management
+  router.get('/rfx/:rfxId/suppliers', async (req, res, next) => {
+    try {
+      if (!f2Service || !req.isolationContext) {
+        throw new ApiError(500, 'F2_SERVICE_UNAVAILABLE', 'Phase F.2 service is not initialized.');
+      }
+      const suppliers = await f2Service.listSuppliersForRfx(
+        req.isolationContext,
+        String(req.params.rfxId)
+      );
+      res.status(200).json(suppliers);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post(
+    '/rfx/:rfxId/suppliers',
+    validateRequest({
+      source: 'body',
+      requiredKeys: ['name', 'contactEmail', 'location'],
+      allowedKeys: [
+        'id',
+        'name',
+        'shortName',
+        'location',
+        'contactPerson',
+        'contactEmail',
+        'documentFormat',
+        'currencyQuoted',
+        'deliveryLeadTimeDays',
+        'paymentTermsQuoted',
+        'freightPolicy',
+        'gstPolicy',
+        'passedMandatoryQualityGates',
+      ],
+    }),
+    async (req, res, next) => {
+      try {
+        if (!f2Service || !req.isolationContext) {
+          throw new ApiError(500, 'F2_SERVICE_UNAVAILABLE', 'Phase F.2 service is not initialized.');
+        }
+        const invited = await f2Service.inviteSupplierToRfx(
+          req.isolationContext,
+          String(req.params.rfxId),
+          req.body
+        );
+        res.status(201).json(invited);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // 4. Vendor Document Uploads
+  router.post(
+    '/rfx/:rfxId/documents',
+    validateRequest({
+      source: 'body',
+      requiredKeys: ['supplierId', 'fileName'],
+      allowedKeys: [
+        'supplierId',
+        'fileName',
+        'base64Content',
+        'rawTextContent',
+        'quotedItems',
+      ],
+    }),
+    async (req, res, next) => {
+      try {
+        if (!f2Service || !req.isolationContext) {
+          throw new ApiError(500, 'F2_SERVICE_UNAVAILABLE', 'Phase F.2 service is not initialized.');
+        }
+        const uploaded = await f2Service.uploadSupplierDocument(
+          req.isolationContext,
+          String(req.params.rfxId),
+          req.body
+        );
+        res.status(201).json(uploaded);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.get('/rfx/:rfxId/documents', async (req, res, next) => {
+    try {
+      if (!f2Service || !req.isolationContext) {
+        throw new ApiError(500, 'F2_SERVICE_UNAVAILABLE', 'Phase F.2 service is not initialized.');
+      }
+      const docs = await f2Service.listDocumentsForRfx(
+        req.isolationContext,
+        String(req.params.rfxId)
+      );
+      res.status(200).json(docs);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // 5. Extraction Job Status
+  router.get('/rfx/:rfxId/extractions', async (req, res, next) => {
+    try {
+      if (!f2Service || !req.isolationContext) {
+        throw new ApiError(500, 'F2_SERVICE_UNAVAILABLE', 'Phase F.2 service is not initialized.');
+      }
+      const jobs = await f2Service.listExtractionJobsForRfx(
+        req.isolationContext,
+        String(req.params.rfxId)
+      );
+      res.status(200).json(jobs);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/rfx/:rfxId/extractions/:jobId', async (req, res, next) => {
+    try {
+      if (!f2Service || !req.isolationContext) {
+        throw new ApiError(500, 'F2_SERVICE_UNAVAILABLE', 'Phase F.2 service is not initialized.');
+      }
+      const status = await f2Service.getExtractionJobStatus(
+        req.isolationContext,
+        String(req.params.rfxId),
+        String(req.params.jobId)
+      );
+      res.status(200).json(status);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // 6. Extracted Quotation Retrieval
+  router.get('/rfx/:rfxId/quotations', async (req, res, next) => {
+    try {
+      if (!f2Service || !req.isolationContext) {
+        throw new ApiError(500, 'F2_SERVICE_UNAVAILABLE', 'Phase F.2 service is not initialized.');
+      }
+      const quotations = await f2Service.getExtractedQuotationsForRfx(
+        req.isolationContext,
+        String(req.params.rfxId)
+      );
+      res.status(200).json(quotations);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // 7. Bid Comparison
+  router.get('/rfx/:rfxId/bid-comparison', async (req, res, next) => {
+    try {
+      if (!f2Service || !req.isolationContext) {
+        throw new ApiError(500, 'F2_SERVICE_UNAVAILABLE', 'Phase F.2 service is not initialized.');
+      }
+      const matrix = await f2Service.getBidComparisonMatrix(
+        req.isolationContext,
+        String(req.params.rfxId)
+      );
+      res.status(200).json(matrix);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // 8. Scenario Evaluation
+  router.post(
+    '/rfx/:rfxId/scenarios/evaluate',
+    validateRequest({
+      source: 'body',
+      allowedKeys: [
+        'name',
+        'strategy',
+        'singleTargetVendorId',
+        'includedVendorIds',
+        'enforceMandatoryQualityGate',
+        'includeUnverifiedAssumptions',
+        'usdToInrRate',
+        'applyGlobalFootnoteDiscount',
+        'standardFreightOverridePct',
+        'maxLeadTimeDaysFilter',
+        'saveSimulation',
+      ],
+    }),
+    async (req, res, next) => {
+      try {
+        if (!f2Service || !req.isolationContext) {
+          throw new ApiError(500, 'F2_SERVICE_UNAVAILABLE', 'Phase F.2 service is not initialized.');
+        }
+        const evaluation = await f2Service.evaluateRfxScenario(
+          req.isolationContext,
+          String(req.params.rfxId),
+          req.body || {}
+        );
+        res.status(200).json(evaluation);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // 9. Award Recommendation & Sequential Approvals
+  router.get('/rfx/:rfxId/award-recommendation', async (req, res, next) => {
+    try {
+      if (!f2Service || !req.isolationContext) {
+        throw new ApiError(500, 'F2_SERVICE_UNAVAILABLE', 'Phase F.2 service is not initialized.');
+      }
+      const award = await f2Service.getAwardRecommendation(
+        req.isolationContext,
+        String(req.params.rfxId)
+      );
+      res.status(200).json(award);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post(
+    '/rfx/:rfxId/award-recommendation',
+    validateRequest({
+      source: 'body',
+      requiredKeys: ['action'],
+      allowedKeys: ['action', 'stageId', 'comment'],
+    }),
+    async (req, res, next) => {
+      try {
+        if (!f2Service || !req.isolationContext) {
+          throw new ApiError(500, 'F2_SERVICE_UNAVAILABLE', 'Phase F.2 service is not initialized.');
+        }
+        const updated = await f2Service.promoteOrSignOffAwardRecommendation(
+          req.isolationContext,
+          String(req.params.rfxId),
+          req.body
+        );
+        res.status(200).json(updated);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // 10. Audit History (Append-Only Ledger)
+  router.get('/rfx/:rfxId/audit-history', async (req, res, next) => {
+    try {
+      if (!f2Service || !req.isolationContext) {
+        throw new ApiError(500, 'F2_SERVICE_UNAVAILABLE', 'Phase F.2 service is not initialized.');
+      }
+      const history = await f2Service.getAuditHistoryForRfx(
+        req.isolationContext,
+        String(req.params.rfxId)
+      );
+      res.status(200).json(history);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.delete('/rfx/:rfxId/audit-history/:eventId', (req, _res, next) => {
+    try {
+      if (!f2Repositories) {
+        throw new ApiError(500, 'F2_SERVICE_UNAVAILABLE', 'Phase F.2 repository is not initialized.');
+      }
+      f2Repositories.auditLedger.attemptIllegalMutationOrDelete(String(req.params.eventId));
+    } catch (err) {
+      next(err);
+    }
+  });
 
   // Catch-all 404 for unknown /api/* routes
   router.use(apiNotFoundHandler);

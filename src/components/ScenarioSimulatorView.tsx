@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   BarChart,
   Bar,
@@ -13,6 +13,8 @@ import {
   ArrowRight,
   RotateCcw,
   Play,
+  Bookmark,
+  AlertTriangle,
 } from 'lucide-react';
 import {
   LineItem,
@@ -23,12 +25,16 @@ import {
   ExtractionException,
   ScenarioConfig,
   AwardAllocationStrategy,
+  GovernanceSettings,
+  SavedScenarioSnapshot,
 } from '../types/procurement';
 import {
   evaluateScenario,
   formatInr,
   formatLakhs,
   calculateVendorQualification,
+  validateScenarioForAwardLock,
+  DEFAULT_GOVERNANCE_SETTINGS,
 } from '../services/procurementEngine';
 import { TrustBadge } from './GovernanceUI';
 
@@ -40,6 +46,10 @@ interface ScenarioSimulatorViewProps {
   responses: VendorQuestionnaireResponse[];
   exceptions: ExtractionException[];
   scenarioConfig: ScenarioConfig;
+  governanceSettings?: GovernanceSettings;
+  savedSnapshots: SavedScenarioSnapshot[];
+  onSaveSnapshot: (snapshotName: string) => void;
+  onLoadSnapshot: (snapshot: SavedScenarioSnapshot) => void;
   onChangeScenarioConfig: (updated: ScenarioConfig) => void;
   onPromoteToAward: () => void;
   onExtractAllVendors: () => void;
@@ -53,10 +63,16 @@ export const ScenarioSimulatorView: React.FC<ScenarioSimulatorViewProps> = ({
   responses,
   exceptions,
   scenarioConfig,
+  governanceSettings = DEFAULT_GOVERNANCE_SETTINGS,
+  savedSnapshots,
+  onSaveSnapshot,
+  onLoadSnapshot,
   onChangeScenarioConfig,
   onPromoteToAward,
   onExtractAllVendors,
 }) => {
+  const [snapshotNameInput, setSnapshotNameInput] = useState('');
+
   const extractedCount = vendors.filter(
     (v) => v.processingStatus === 'extracted_NeedsReview' || v.processingStatus === 'verified'
   ).length;
@@ -74,8 +90,11 @@ export const ScenarioSimulatorView: React.FC<ScenarioSimulatorViewProps> = ({
     quoteCells,
     questions,
     responses,
-    exceptions
+    exceptions,
+    governanceSettings
   );
+
+  const lockValidation = validateScenarioForAwardLock(scenarioConfig, currentResult);
 
   // Baseline & Standard Benchmarks for Before-and-After comparison
   const benchmarkSplit = evaluateScenario(
@@ -96,7 +115,8 @@ export const ScenarioSimulatorView: React.FC<ScenarioSimulatorViewProps> = ({
     quoteCells,
     questions,
     responses,
-    exceptions
+    exceptions,
+    governanceSettings
   );
 
   const benchmarkSingleGlobal = evaluateScenario(
@@ -113,7 +133,8 @@ export const ScenarioSimulatorView: React.FC<ScenarioSimulatorViewProps> = ({
     quoteCells,
     questions,
     responses,
-    exceptions
+    exceptions,
+    governanceSettings
   );
 
   const benchmarkSingleApex = evaluateScenario(
@@ -130,12 +151,11 @@ export const ScenarioSimulatorView: React.FC<ScenarioSimulatorViewProps> = ({
     quoteCells,
     questions,
     responses,
-    exceptions
+    exceptions,
+    governanceSettings
   );
 
-  const [compareTargetKey, setCompareTargetKey] = React.useState<
-    'optimal_split' | 'single_global' | 'single_apex' | 'dual_resilient' | 'unrestricted_low'
-  >('single_global');
+  const [compareTargetKey, setCompareTargetKey] = React.useState<string>('single_global');
 
   const benchmarkDualResilient = evaluateScenario(
     {
@@ -150,7 +170,8 @@ export const ScenarioSimulatorView: React.FC<ScenarioSimulatorViewProps> = ({
     quoteCells,
     questions,
     responses,
-    exceptions
+    exceptions,
+    governanceSettings
   );
 
   const benchmarkUnrestrictedLow = evaluateScenario(
@@ -166,10 +187,11 @@ export const ScenarioSimulatorView: React.FC<ScenarioSimulatorViewProps> = ({
     quoteCells,
     questions,
     responses,
-    exceptions
+    exceptions,
+    governanceSettings
   );
 
-  const compareTargetMap = {
+  const compareTargetMap: Record<string, { label: string; result: typeof currentResult }> = {
     optimal_split: {
       label: 'Standard Optimal QA Split (4 Vendors)',
       result: benchmarkSplit,
@@ -192,7 +214,15 @@ export const ScenarioSimulatorView: React.FC<ScenarioSimulatorViewProps> = ({
     },
   };
 
-  const selectedComparisonStrategy = compareTargetMap[compareTargetKey];
+  for (const snap of savedSnapshots) {
+    compareTargetMap[`saved_${snap.id}`] = {
+      label: `Saved Snapshot: ${snap.name}`,
+      result: snap.result,
+    };
+  }
+
+  const selectedComparisonStrategy =
+    compareTargetMap[compareTargetKey] || compareTargetMap.single_global!;
 
   const toggleVendorInclusion = (vendorId: string) => {
     const exists = scenarioConfig.includedVendorIds.includes(vendorId);
@@ -238,20 +268,43 @@ export const ScenarioSimulatorView: React.FC<ScenarioSimulatorViewProps> = ({
             </span>
           </div>
           <p className="text-xs text-slate-500 mt-0.5">
-            Simulate supplier splits, quality gate overrides, freight assumptions, and currency exchange rates
+            Simulate supplier splits, quality gate overrides, freight assumptions, and currency exchange rates (Active OCR Gate: {governanceSettings.ocrThresholdPct}%)
           </p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           {extractedCount < vendors.length && (
             <button
               onClick={onExtractAllVendors}
               className="px-3 py-1.5 text-xs font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-md inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Play className="w-3 h-3 fill-amber-700" />
-              <span>Mark All 5 Extracted</span>
+              <span>Mark All {vendors.length} Extracted</span>
             </button>
           )}
+          <div className="inline-flex items-center gap-1">
+            <input
+              type="text"
+              value={snapshotNameInput}
+              onChange={(e) => setSnapshotNameInput(e.target.value)}
+              placeholder="Snapshot label..."
+              className="px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md w-36 focus:outline-none focus:border-[#6161F5]"
+            />
+            <button
+              onClick={() => {
+                const label =
+                  snapshotNameInput.trim() ||
+                  `${scenarioConfig.strategy.replace(/_/g, ' ')} (FX ₹${scenarioConfig.usdToInrRate})`;
+                onSaveSnapshot(label);
+                setSnapshotNameInput('');
+              }}
+              className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md inline-flex items-center gap-1 cursor-pointer"
+              title="Save scenario snapshot to persistent application state"
+            >
+              <Bookmark className="w-3.5 h-3.5 text-[#6161F5]" />
+              <span>Save Snapshot ({savedSnapshots.length})</span>
+            </button>
+          </div>
           <button
             onClick={resetDefaults}
             className="px-3 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-300 hover:bg-slate-50 rounded-md inline-flex items-center gap-1.5 cursor-pointer"
@@ -261,13 +314,29 @@ export const ScenarioSimulatorView: React.FC<ScenarioSimulatorViewProps> = ({
           </button>
           <button
             onClick={onPromoteToAward}
-            className="px-3.5 py-1.5 text-xs font-medium text-white bg-[#6161F5] hover:bg-[#4F4FE0] rounded-md inline-flex items-center gap-1.5 cursor-pointer"
+            disabled={!lockValidation.valid}
+            title={
+              !lockValidation.valid
+                ? lockValidation.errors.join(' ')
+                : 'Promote active scenario to Award Recommendation'
+            }
+            className="px-3.5 py-1.5 text-xs font-medium text-white bg-[#6161F5] hover:bg-[#4F4FE0] disabled:opacity-40 disabled:cursor-not-allowed rounded-md inline-flex items-center gap-1.5 cursor-pointer"
           >
             <span>Apply to Award Recommendation</span>
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
+
+      {!lockValidation.valid && (
+        <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg flex items-center gap-2.5 text-xs text-rose-900">
+          <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+          <div>
+            <span className="font-semibold">Invalid Award Scenario Configuration: </span>
+            <span>{lockValidation.errors.join(' ')}</span>
+          </div>
+        </div>
+      )}
 
       {/* Main Simulator Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -713,34 +782,46 @@ export const ScenarioSimulatorView: React.FC<ScenarioSimulatorViewProps> = ({
                     <th className="py-2.5 px-4 text-right">Awarded SKUs</th>
                     <th className="py-2.5 px-4 text-right">Max Delivery</th>
                     <th className="py-2.5 px-4">Quality Compliance</th>
+                    <th className="py-2.5 px-4 text-right">Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200/70">
                   {[
                     {
-                      label: 'Active Simulation (Strategy A)',
+                      label: `Active Simulation: ${scenarioConfig.name} (Strategy A)`,
                       res: currentResult,
                       highlight: true,
+                      snapshot: undefined as SavedScenarioSnapshot | undefined,
                     },
+                    ...savedSnapshots.map((snap) => ({
+                      label: `Saved Snapshot: ${snap.name}`,
+                      res: snap.result,
+                      highlight: false,
+                      snapshot: snap,
+                    })),
                     {
                       label: 'Benchmark: Standard Optimal QA Split (4 Vendors)',
                       res: benchmarkSplit,
                       highlight: false,
+                      snapshot: undefined as SavedScenarioSnapshot | undefined,
                     },
                     {
                       label: 'Benchmark: Dual-Vendor Resilient Split (Apex + Global)',
                       res: benchmarkDualResilient,
                       highlight: false,
+                      snapshot: undefined as SavedScenarioSnapshot | undefined,
                     },
                     {
                       label: 'Benchmark: 100% Global Corrugators Single-Award',
                       res: benchmarkSingleGlobal,
                       highlight: false,
+                      snapshot: undefined as SavedScenarioSnapshot | undefined,
                     },
                     {
                       label: 'Benchmark: 100% Apex Packaging Single-Award',
                       res: benchmarkSingleApex,
                       highlight: false,
+                      snapshot: undefined as SavedScenarioSnapshot | undefined,
                     },
                   ].map((row, idx) => (
                     <tr
@@ -759,7 +840,7 @@ export const ScenarioSimulatorView: React.FC<ScenarioSimulatorViewProps> = ({
                         {formatLakhs(row.res.totalSavingsInr)} ({row.res.savingsPct}%)
                       </td>
                       <td className="py-3 px-4 text-right font-mono">
-                        {row.res.awardedLineItemsCount} / 30
+                        {row.res.awardedLineItemsCount} / {lineItems.length}
                       </td>
                       <td className="py-3 px-4 text-right font-mono">
                         {row.res.maxDeliveryDays}d
@@ -774,6 +855,20 @@ export const ScenarioSimulatorView: React.FC<ScenarioSimulatorViewProps> = ({
                           labelOverride={row.res.qualityComplianceStatus}
                         />
                       </td>
+                      <td className="py-3 px-4 text-right">
+                        {row.snapshot ? (
+                          <button
+                            onClick={() => onLoadSnapshot(row.snapshot!)}
+                            className="px-2.5 py-1 text-[11px] font-medium text-[#6161F5] bg-[#6161F5]/[0.08] hover:bg-[#6161F5]/[0.15] rounded cursor-pointer"
+                          >
+                            Load Snapshot
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-slate-400">
+                            {row.highlight ? 'Active' : 'Benchmark'}
+                          </span>
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -786,7 +881,7 @@ export const ScenarioSimulatorView: React.FC<ScenarioSimulatorViewProps> = ({
             <div className="px-5 py-3.5 border-b border-slate-200/80 bg-slate-50/50 flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-xs font-semibold text-slate-900">
-                  Side-by-Side Strategy Comparison (All 30 Line Items)
+                  Side-by-Side Strategy Comparison (All {lineItems.length} Line Items)
                 </h3>
                 <p className="text-[11px] text-slate-500">
                   Compare line-item supplier assignment and landed unit cost between Strategy A (Active) and Strategy B
@@ -796,16 +891,7 @@ export const ScenarioSimulatorView: React.FC<ScenarioSimulatorViewProps> = ({
                 <span className="text-slate-500">Compare Strategy A vs:</span>
                 <select
                   value={compareTargetKey}
-                  onChange={(e) =>
-                    setCompareTargetKey(
-                      e.target.value as
-                        | 'optimal_split'
-                        | 'single_global'
-                        | 'single_apex'
-                        | 'dual_resilient'
-                        | 'unrestricted_low'
-                    )
-                  }
+                  onChange={(e) => setCompareTargetKey(e.target.value)}
                   className="px-2.5 py-1 bg-white border border-slate-300 rounded-md font-medium text-slate-800"
                 >
                   <option value="single_global">Strategy B: 100% Global Corrugators</option>
@@ -813,6 +899,11 @@ export const ScenarioSimulatorView: React.FC<ScenarioSimulatorViewProps> = ({
                   <option value="optimal_split">Strategy B: Standard Optimal QA Split</option>
                   <option value="dual_resilient">Strategy B: Dual-Vendor Resilient Split</option>
                   <option value="unrestricted_low">Strategy B: Unrestricted Lowest Price (QA Off)</option>
+                  {savedSnapshots.map((snap) => (
+                    <option key={snap.id} value={snap.id}>
+                      Strategy B: Saved Snapshot — {snap.name}
+                    </option>
+                  ))}
                 </select>
               </div>
             </div>

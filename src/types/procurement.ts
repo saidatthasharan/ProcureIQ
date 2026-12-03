@@ -8,6 +8,8 @@ export type WorkspaceId =
   | 'scenario-simulator'
   | 'award-recommendations'
   | 'reports-exports'
+  | 'procurement-sandbox'
+  | 'ai-intelligence-lab'
   | 'settings';
 
 export type PackagingCategory =
@@ -18,7 +20,8 @@ export type PackagingCategory =
   | 'Corrugated Sheets'
   | 'Custom-Sized Cartons'
   | 'Packaging Rolls'
-  | 'Die-Cut & Partition Inserts';
+  | 'Die-Cut & Partition Inserts'
+  | string;
 
 export type ApprovalStatus = 'ai_generated' | 'buyer_approved' | 'buyer_edited';
 
@@ -32,7 +35,7 @@ export interface LineItem {
   gsmAndFlute: string; // e.g., "180/150/150/150/180 GSM, B+C Flute"
   dimensionsMm: string; // e.g., "600 x 400 x 400 mm"
   quantity: number;
-  standardUom: 'Box' | 'Piece' | 'Sheet' | 'Roll' | 'Kg' | 'Set';
+  standardUom: 'Box' | 'Piece' | 'Sheet' | 'Roll' | 'Kg' | 'Set' | string;
   targetDeliveryDays: number;
   qualityRequirement: string;
   expectedPriceMinInr: number;
@@ -41,7 +44,15 @@ export interface LineItem {
   approvalStatus: ApprovalStatus;
 }
 
-export type DocumentFormat = 'Excel (.xlsx)' | 'PDF (.pdf)' | 'Word (.docx)' | 'Image (.jpg)' | 'Email (.eml)';
+export type DocumentFormat =
+  | 'Excel (.xlsx)'
+  | 'PDF (.pdf)'
+  | 'Word (.docx)'
+  | 'Image (.jpg)'
+  | 'Image (.png)'
+  | 'CSV (.csv)'
+  | 'Email (.eml)'
+  | string;
 
 export type VendorProcessingStatus =
   | 'unextracted'
@@ -61,8 +72,8 @@ export type ValidationBadgeType =
   | 'quality_disqualified';
 
 export interface Vendor {
-  id: string; // V-APEX, V-GLOBAL, V-PRIMEPACK, V-SOUTHERN, V-ECOWRAP
-  code: 'Vendor A' | 'Vendor B' | 'Vendor C' | 'Vendor D' | 'Vendor E';
+  id: string; // V-APEX, V-GLOBAL, V-PRIMEPACK, V-SOUTHERN, V-ECOWRAP, or newly invited vendor IDs
+  code: 'Vendor A' | 'Vendor B' | 'Vendor C' | 'Vendor D' | 'Vendor E' | string;
   name: string;
   shortName: string;
   location: string;
@@ -85,6 +96,7 @@ export interface Vendor {
   freightExtraPct: number;
   footnoteDiscountPct: number;
   gstPolicy: '18% GST Extra (Standard)' | 'Inclusive of 18% GST';
+  currencyQuoted?: 'INR' | 'USD';
   clarificationRequested?: boolean;
   clarificationNote?: string;
 }
@@ -114,6 +126,10 @@ export interface VendorQuoteCell {
   gstNormalisationAdjustmentPct: number;
   normalisedUnitPriceInr: number | null; // Null if missing or blocked by unverified unit/historical ambiguity
   provisionalUnitPriceInr: number | null; // Underlying figure if resolved
+  originalNormalisedUnitPriceInr?: number | null; // Preserves original formula rate when manual override is applied
+  originalValidationStatus?: QuoteValidationStatus;
+  originalIsComparable?: boolean;
+  manualOverrideApplied?: boolean;
   confidencePct: number;
   sourceReference: string; // Cell, Page+Footnote, Paragraph, OCR Box, Email Line
   sourceSnippet: string;
@@ -247,6 +263,87 @@ export interface ScenarioResult {
   itemAllocations: ScenarioItemAllocation[];
 }
 
+export interface CommercialTerms {
+  rfqTitle: string;
+  deliveryDays: number;
+  paymentDays: number;
+  incoterms: string;
+  quoteValidityDays: number;
+  warrantyAndDefectLiability: string;
+  scopeSummary: string;
+}
+
+export interface GovernanceSettings {
+  ocrThresholdPct: number; // default 85
+  gstBaselinePct: number; // default 18
+  blockHistoricalRates: boolean; // default true
+}
+
+export interface SavedScenarioSnapshot {
+  id: string;
+  name: string;
+  savedAt: string;
+  savedByRole: ProcurementRole;
+  config: ScenarioConfig;
+  result: ScenarioResult;
+}
+
+export type ProcurementRole =
+  | 'category_buyer'
+  | 'procurement_head'
+  | 'finance_controller'
+  | 'auditor';
+
+export type ApprovalStageId = 'STAGE_1_BUYER' | 'STAGE_2_HEAD' | 'STAGE_3_FINANCE';
+
+export type ApprovalStageStatus = 'pending' | 'approved' | 'stale';
+
+export interface ApprovalSignoffStage {
+  stageId: ApprovalStageId;
+  stageOrder: 1 | 2 | 3;
+  requiredRole: 'category_buyer' | 'procurement_head' | 'finance_controller';
+  roleTitle: string;
+  defaultApproverName: string;
+  status: ApprovalStageStatus;
+  approvedBy?: string;
+  approvedAt?: string;
+  approvedFingerprint?: string;
+  staleReason?: string;
+  comment?: string;
+}
+
+export type AuditActionCategory =
+  | 'RFX_SPEC_CHANGE'
+  | 'VENDOR_INVITATION'
+  | 'EXTRACTION'
+  | 'DOCUMENT_INGESTION'
+  | 'CELL_VERIFICATION'
+  | 'CELL_OVERRIDE_RESTORE'
+  | 'EXCEPTION_RESOLUTION'
+  | 'RULE_VERIFICATION'
+  | 'GOVERNANCE_SETTINGS'
+  | 'SCENARIO_SNAPSHOT'
+  | 'AWARD_APPROVAL'
+  | 'APPROVAL_INVALIDATION'
+  | 'SANDBOX_SCENARIO'
+  | 'RAG_EVALUATION'
+  | 'DEMO_RESET';
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp: string;
+  actorIdentity: string;
+  roleContext: ProcurementRole;
+  category: AuditActionCategory;
+  actionTitle: string;
+  targetEntity: string;
+  previousValue: string;
+  newValue: string;
+  reasonOrComment?: string;
+  storageType: 'temporary_in_memory' | 'persistent_server';
+  isCompensatingEvent?: boolean;
+}
+
 export interface AnalystMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -255,6 +352,24 @@ export interface AnalystMessage {
   isDemoSimulation: boolean;
   headlineAnswer?: string;
   narrativeParagraphs?: string[];
+  verifiedFacts?: string[];
+  aiInterpretation?: string[];
+  retrievalMode?: 'keyword_bm25' | 'vector_approx' | 'hybrid_rrf';
+  synthesisModelId?: string;
+  embeddingProviderType?: 'deterministic_local_test_approximation' | 'gemini_server_embedding';
+  isTestApproximation?: boolean;
+  abstained?: boolean;
+  adversarialBlocked?: boolean;
+  latencyMs?: number;
+  citations?: {
+    citationId: string;
+    vendorName: string;
+    documentFileName: string;
+    sourceReference: string;
+    snippet: string;
+    confidencePct: number;
+    verifiedInCorpus: boolean;
+  }[];
   tableData?: {
     headers: string[];
     rows: (string | number)[][];
@@ -287,3 +402,4 @@ export interface ILlmProcurementAnalyst {
   mode: 'demo_deterministic' | 'live_gemini_api';
   queryProcurementDataset(question: string, contextSnapshot: unknown): Promise<AnalystMessage>;
 }
+

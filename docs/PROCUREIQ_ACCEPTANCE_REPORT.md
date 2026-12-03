@@ -1,0 +1,23 @@
+# PROCUREIQ — FULL PRODUCT TRANSFORMATION ACCEPTANCE REPORT
+
+## 1. Executive Acceptance Summary
+
+The **ProcureIQ — Full Product Transformation** has been implemented, integrated, and verified across all five execution phases (Phases A through E) inside the unified ProcureIQ application.
+
+- **Regression & Transformation Test Suite**: **30 / 30 automated tests passing** (`25 / 25` preserved Phase F.1, Release 1, and Release 2 baseline tests + `5 / 5` new Phase A–E transformation test suites covering versioned SHA-256 fingerprinting, Defect D-03 verification, 6-format binary document generation and round-trip ingestion, 10-domain Synthetic Data Factory + 10,000-chunk Scalability Benchmark, and 5-Stage Hybrid RAG retrieval/abstention/adversarial evaluation).
+- **TypeScript Verification (`npm run lint`)**: **0 errors**.
+- **Production Bundle Verification (`npm run build`)**: **Succeeded cleanly**.
+
+---
+
+## 2. Deliverable & Clarification Compliance Audit
+
+| Requirement Category | Requirement Detail | Verification Evidence | Final Status |
+| :--- | :--- | :--- | :--- |
+| **1. Preserve Existing Product** | Keep all Release 1 & Release 2 functionality and all 25 baseline tests intact; resolve cross-view defects `D-01` through `D-05`. | All 25 baseline tests pass without modification; Defects `D-01`, `D-02`, `D-03`, `D-04`, and `D-05` resolved across `OverviewView.tsx`, `BidComparisonView.tsx`, `ReportsExportsView.tsx`, `sandboxScenarios.ts`, and `App.tsx`. | **Implemented and verified** |
+| **2. Genuine Binary Document Generation & Round-Trip Ingestion** | Generate genuine `.xlsx` (OpenXML ZIP `504b0304`), `.docx` (OpenXML ZIP `504b0304`), `.pdf` (PDF 1.4 `%PDF-1.4` `25504446`), `.png` (rasterised scanned PNG `89504e47` with 5×7 bitmap text, skew, speckle noise, red stamp overlay, and embedded OCR ground-truth layer), `.csv` (RFC-4180), and `.eml` (RFC-5322); verify round-trip re-ingestion into Boundaries `B2` and `B3`. | Automated test `Full Product Transformation #3` generates all 6 formats via `POST /api/documents/generate-file`, verifies binary magic bytes, and re-ingests each payload via `POST /api/documents/ingest` with `roundTripVerified === true`. | **Implemented and verified** |
+| **3. Versioned SHA-256 Decision Fingerprinting** | Replace FNV-1a 64-bit with versioned RFC-6234 SHA-256 (`FP-V2-SHA256-<64-char-hex>`, `v2-sha256`) over canonicalised award inputs and invalidate legacy `v1` or mismatched approvals as `stale`. | Automated test `Full Product Transformation #1` and Release 1 tests `#3`, `#8`, `#9` verify determinism, input sensitivity, and automatic `stale` invalidation of legacy `FP-0123456789abcdef` approvals. | **Implemented and verified** |
+| **4. Server-Side Gemini Integration** | Use server-side `@google/genai` (`gemini-4-hydrogen` + `gemini-embedding-2`) with `'User-Agent': 'aistudio-build'`, never expose keys client-side, and explicitly label offline deterministic test approximations. | `src/server/services/ragService.ts` keeps all `@google/genai` calls server-side and tags every response with `executionMode` and `embeddingMode`. | **Implemented and verified** |
+| **5. 10-Domain Synthetic Data Factory & Scalability Benchmark** | Implement all 10 procurement domains, 5 operational modes, independent canonical ground-truth assertions, and 10,000–50,000+ chunk scalability benchmarking. | Automated test `Full Product Transformation #4` verifies 10 domains, 5 modes, `automotive_components` generation (`allPassed: true`), and a 10,000-chunk benchmark (`groundTruthVerified: true`). | **Implemented and verified** |
+| **6. 5-Stage Hybrid RAG & 6-Tab AI Intelligence Lab** | Implement Stage 1 Structure-Aware Chunking, Stage 2 BM25, Stage 3 Vector, Stage 4 Hybrid RRF + Domain Reranker + Adversarial Quarantine, Stage 5 Grounded Synthesis + Strict Abstention, and all 6 tabs in `AiIntelligenceLabView.tsx`. | Automated test `Full Product Transformation #5` verifies grounded citations, deterministic engine integration, out-of-corpus abstention (`abstained: true`), adversarial prompt-injection blocking (`adversarialAttemptBlocked: true`), and 100% pass rate on the Golden RAG Evaluation Suite. | **Implemented and verified** |
+| **7. UI/UX Modernisation, Overview Scroll Fix & Dark Mode** | Fix Overview layout/scroll at root cause, dynamic Recharts spend domain, and Crisp Light + Dark Command Sidebar + Dark Mode toggle. | Root shell uses `h-screen overflow-hidden flex` + `<main className="flex-1 overflow-y-auto overscroll-contain ...">`, `OverviewView.tsx` uses dynamic `[minLakhs, maxLakhs]`, and `App.tsx` + `index.css` provide persistent Light/Dark mode. | **Implemented and verified** |

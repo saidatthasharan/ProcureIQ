@@ -126,6 +126,7 @@ export const SourceEvidenceDrawer: React.FC<{
   conversionRule?: ConversionRule;
   isVendorQualityQualified: boolean;
   onVerifyCell: (itemId: string, vendorId: string, newPriceInr?: number) => void;
+  onRestoreCellFormula?: (itemId: string, vendorId: string) => void;
   onRequestClarification: (vendorId: string, itemId: string, note: string) => void;
 }> = ({
   isOpen,
@@ -136,6 +137,7 @@ export const SourceEvidenceDrawer: React.FC<{
   conversionRule,
   isVendorQualityQualified,
   onVerifyCell,
+  onRestoreCellFormula,
   onRequestClarification,
 }) => {
   const [overrideInput, setOverrideInput] = React.useState<string>('');
@@ -307,6 +309,16 @@ export const SourceEvidenceDrawer: React.FC<{
                     : '—'}
                 </span>
               </div>
+              {cell.originalNormalisedUnitPriceInr !== undefined &&
+                cell.originalNormalisedUnitPriceInr !== null &&
+                cell.manualOverrideApplied && (
+                  <div className="px-3.5 py-2 bg-amber-50/70 flex items-center justify-between text-[11px] text-amber-900">
+                    <span>Original Formula Rate (Preserved)</span>
+                    <span className="font-mono font-semibold">
+                      ₹{cell.originalNormalisedUnitPriceInr.toFixed(2)}
+                    </span>
+                  </div>
+                )}
               {cell.normalisedUnitPriceInr !== null && (
                 <div className="px-3.5 py-2.5 flex items-center justify-between text-slate-500">
                   <span>Extended Line Total</span>
@@ -334,8 +346,18 @@ export const SourceEvidenceDrawer: React.FC<{
           {/* Buyer Verification Action */}
           {cell.quoted && (
             <div className="p-4 border border-slate-200 rounded-lg space-y-3">
-              <div className="text-xs font-semibold text-slate-900">
-                Buyer Verification & Override
+              <div className="flex items-center justify-between">
+                <div className="text-xs font-semibold text-slate-900">
+                  Buyer Verification & Override
+                </div>
+                {cell.manualOverrideApplied && onRestoreCellFormula && (
+                  <button
+                    onClick={() => onRestoreCellFormula(item.id, vendor.id)}
+                    className="text-[11px] font-medium text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 px-2 py-0.5 rounded cursor-pointer"
+                  >
+                    Restore Formula Rate
+                  </button>
+                )}
               </div>
               <div className="flex items-end gap-2.5">
                 <div className="flex-1">

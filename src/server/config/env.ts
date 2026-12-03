@@ -119,11 +119,17 @@ export function loadAndValidateEnv(rawEnv: NodeJS.ProcessEnv = process.env): Ser
   }
 
   // Ensure no VITE_ leaked secrets exist
-  if (rawEnv.VITE_GEMINI_API_KEY || rawEnv.VITE_SUPABASE_SERVICE_ROLE_KEY) {
+  const leakedViteVars = Object.keys(rawEnv).filter(
+    (key) =>
+      key.startsWith('VITE_') &&
+      Boolean(rawEnv[key]) &&
+      /(GEMINI|SERVICE_ROLE|DATABASE_URL|SECRET|PRIVATE|PASSWORD)/i.test(key)
+  );
+  if (leakedViteVars.length > 0) {
     issues.push({
       variable: 'VITE_*',
       severity: 'error',
-      message: 'Server-side secrets (GEMINI_API_KEY or SUPABASE_SERVICE_ROLE_KEY) must NEVER be prefixed with VITE_.',
+      message: `Server-side secrets (${leakedViteVars.join(', ')}) must NEVER be prefixed with VITE_.`,
     });
   }
 

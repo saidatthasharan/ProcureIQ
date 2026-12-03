@@ -100,11 +100,12 @@ export const ReportsExportsView: React.FC<ReportsExportsViewProps> = ({
         'Qty',
         'UOM',
         'Baseline Rate (INR)',
-        'Apex Packaging (INR)',
-        'Global Corrugators (INR)',
-        'PrimePack Solutions (INR)',
-        'Southern Box Mfg [Disq] (INR)',
-        'EcoWrap Packaging (INR)',
+        ...vendors.map(
+          (v) =>
+            `${v.shortName}${
+              v.validationStatus === 'Disqualified on Quality' ? ' [Disq]' : ''
+            } (INR)`
+        ),
         'Lowest Eligible Price (INR)',
         'Recommended Vendor',
       ];
@@ -125,18 +126,14 @@ export const ReportsExportsView: React.FC<ReportsExportsViewProps> = ({
           item.quantity,
           item.standardUom,
           item.baselineUnitPriceInr.toFixed(2),
-          getVal('V-APEX'),
-          getVal('V-GLOBAL'),
-          getVal('V-PRIMEPACK'),
-          getVal('V-SOUTHERN'),
-          getVal('V-ECOWRAP'),
+          ...vendors.map((v) => getVal(v.id)),
           alloc?.unitPriceInr ? alloc.unitPriceInr.toFixed(2) : 'N/A',
           recVendor?.shortName || 'Unallocated',
         ];
       });
       return {
-        title: '1. Side-by-Side Vendor Bid Comparison Report (30 Line Items × 5 Vendors)',
-        subtitle: 'Normalised DDP Pashamylaram unit rates (INR Excl. 18% GST) with lowest eligible bidder attribution.',
+        title: `1. Side-by-Side Vendor Bid Comparison Report (${lineItems.length} Line Items × ${vendors.length} Vendors)`,
+        subtitle: 'Normalised DDP unit rates (INR Excl. 18% GST) with lowest eligible bidder attribution.',
         headers,
         rows,
         csvName: 'ProcureIQ_Vendor_Bid_Comparison_2026.csv',

@@ -11,7 +11,11 @@ export interface SafeHealthResponse {
   uptimeSeconds: number;
   persistence: {
     configured: boolean;
+    endpointReachable?: boolean;
+    schemaVerified?: boolean;
+    readWriteVerified?: boolean;
     persistentStorageActive: boolean;
+    activeStorageEngine?: 'in_memory_ephemeral' | 'supabase_postgres_persistent';
     mode: string;
     status: string;
     message: string;
@@ -59,7 +63,11 @@ export class HealthService {
       uptimeSeconds: Math.floor(process.uptime()),
       persistence: {
         configured: dbHealth.configured,
+        endpointReachable: dbHealth.endpointReachable ?? false,
+        schemaVerified: dbHealth.schemaVerified ?? false,
+        readWriteVerified: dbHealth.readWriteVerified ?? false,
         persistentStorageActive: dbHealth.persistentStorageActive,
+        activeStorageEngine: dbHealth.activeStorageEngine ?? 'in_memory_ephemeral',
         mode: dbHealth.mode,
         status: dbHealth.status,
         message: dbHealth.message,

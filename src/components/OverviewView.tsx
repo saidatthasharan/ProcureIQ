@@ -32,6 +32,8 @@ import {
   ExtractionException,
   QuestionnaireQuestion,
   VendorQuestionnaireResponse,
+  ScenarioConfig,
+  GovernanceSettings,
   WorkspaceId,
 } from '../types/procurement';
 import {
@@ -39,6 +41,7 @@ import {
   formatLakhs,
   calculateVendorQualification,
   evaluateScenario,
+  DEFAULT_GOVERNANCE_SETTINGS,
 } from '../services/procurementEngine';
 import { TrustBadge, DocumentFormatIcon } from './GovernanceUI';
 
@@ -49,6 +52,8 @@ interface OverviewViewProps {
   exceptions: ExtractionException[];
   questions: QuestionnaireQuestion[];
   responses: VendorQuestionnaireResponse[];
+  scenarioConfig?: ScenarioConfig;
+  governanceSettings?: GovernanceSettings;
   onNavigate: (workspace: WorkspaceId, filterHint?: string) => void;
   onExtractAllVendors: () => void;
   isExtractingAll: boolean;
@@ -61,6 +66,8 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   exceptions,
   questions,
   responses,
+  scenarioConfig,
+  governanceSettings = DEFAULT_GOVERNANCE_SETTINGS,
   onNavigate,
   onExtractAllVendors,
   isExtractingAll,
@@ -85,48 +92,56 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       v.processingStatus === 'unextracted' ? 'extracted_NeedsReview' : v.processingStatus,
   }));
 
+  const activeBaseConfig: ScenarioConfig = scenarioConfig ?? {
+    id: 'overview-split',
+    name: 'Optimal Quality-Qualified Split',
+    strategy: 'cheapest_eligible_split',
+    includedVendorIds: vendors.map((v) => v.id),
+    enforceMandatoryQualityGate: true,
+    includeUnverifiedAssumptions: false,
+    usdToInrRate: 83.5,
+    applyGlobalFootnoteDiscount: true,
+    standardFreightOverridePct: null,
+    maxLeadTimeDaysFilter: 21,
+  };
+
   const optimalSplit = evaluateScenario(
-    {
-      id: 'overview-split',
-      name: 'Optimal Quality-Qualified Split',
-      strategy: 'cheapest_eligible_split',
-      includedVendorIds: vendors.map((v) => v.id),
-      enforceMandatoryQualityGate: true,
-      includeUnverifiedAssumptions: false,
-      usdToInrRate: 83.5,
-      applyGlobalFootnoteDiscount: true,
-      standardFreightOverridePct: null,
-      maxLeadTimeDaysFilter: 21,
-    },
+    activeBaseConfig,
     lineItems,
     effectiveVendorsForCalc,
     quoteCells,
     questions,
     responses,
-    exceptions
+    exceptions,
+    governanceSettings
   );
+
+  const qualifiedCount = vendors.filter(
+    (v) => calculateVendorQualification(v.id, questions, responses).passedAllMandatory
+  ).length;
+  const disqualifiedCount = vendors.length - qualifiedCount;
 
   const cycleProgressPct = Math.min(
     95,
     Math.round(
       45 +
-        (processedVendors.length / vendors.length) * 30 +
+        (processedVendors.length / Math.max(1, vendors.length)) * 30 +
         ((exceptions.length - openExceptions.length) / Math.max(1, exceptions.length)) * 20
     )
   );
 
   const workflowStages = [
-    { label: 'RFQ Created', detail: '30 SKUs · Oct 28', state: 'completed' },
-    { label: 'Vendors Invited', detail: '5 Suppliers', state: 'completed' },
-    { label: 'Responses Received', detail: '5 Formats Logged', state: 'completed' },
+    { label: 'RFQ Created', detail: `${lineItems.length} SKUs · Active`, state: 'completed' },
+    { label: 'Vendors Invited', detail: `${vendors.length} Suppliers`, state: 'completed' },
+    { label: 'Responses Received', detail: `${vendors.length} Formats Logged`, state: 'completed' },
     {
       label: 'Evaluation',
       detail: allExtracted
         ? `${openExceptions.length} Exceptions in Review`
-        : `${processedVendors.length}/5 Extracted`,
+        : `${processedVendors.length}/${vendors.length} Extracted`,
       state: 'current',
     },
-    { label: 'Award', detail: 'Pending VP Sign-off', state: 'upcoming' },
+    { label: 'Award', detail: '3-Stage Sign-off', state: 'upcoming' },
   ];
 
   const compactKpis = [
@@ -141,7 +156,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     {
       label: 'Vendors Invited',
       value: `${vendors.length}`,
-      sub: '4 Qualified · 1 QA Disqualified',
+      sub: `${qualifiedCount} Qualified · ${disqualifiedCount} QA Disqualified`,
       icon: Users,
       target: 'bid-comparison' as WorkspaceId,
       hint: 'questionnaire',
@@ -150,8 +165,8 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       label: 'Responses Received',
       value: `${vendors.length} / ${vendors.length}`,
       sub: allExtracted
-        ? 'All 5 documents extracted'
-        : `${processedVendors.length}/5 extracted`,
+        ? `All ${vendors.length} documents extracted`
+        : `${processedVendors.length}/${vendors.length} extracted`,
       icon: Inbox,
       target: 'vendor-responses' as WorkspaceId,
       hint: 'all',
@@ -159,7 +174,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     {
       label: 'Line Items Evaluated',
       value: `${lineItems.length}`,
-      sub: '8 Corrugated Categories',
+      sub: `${optimalSplit.awardedLineItemsCount} allocated · ${optimalSplit.unallocatedLineItemsCount} unallocated`,
       icon: Layers,
       target: 'bid-comparison' as WorkspaceId,
       hint: 'all',
@@ -182,68 +197,67 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     },
   ];
 
-  const singleApexScenario = evaluateScenario(
+  const firstVendor = vendors[0];
+  const secondVendor = vendors[1] || vendors[0];
+
+  const singleFirstScenario = evaluateScenario(
     {
-      id: 'overview-apex',
-      name: '100% Apex Packaging',
+      ...activeBaseConfig,
+      id: 'overview-v1',
+      name: `100% ${firstVendor?.shortName || 'Vendor A'}`,
       strategy: 'single_vendor_custom',
-      singleTargetVendorId: 'V-APEX',
-      includedVendorIds: ['V-APEX'],
-      enforceMandatoryQualityGate: true,
-      includeUnverifiedAssumptions: false,
-      usdToInrRate: 83.5,
-      applyGlobalFootnoteDiscount: true,
-      standardFreightOverridePct: null,
-      maxLeadTimeDaysFilter: 21,
+      singleTargetVendorId: firstVendor?.id || 'V-APEX',
+      includedVendorIds: firstVendor ? [firstVendor.id] : [],
     },
     lineItems,
     effectiveVendorsForCalc,
     quoteCells,
     questions,
     responses,
-    exceptions
+    exceptions,
+    governanceSettings
   );
 
-  const singleGlobalScenario = evaluateScenario(
+  const singleSecondScenario = evaluateScenario(
     {
-      id: 'overview-global',
-      name: '100% Global Corrugators',
+      ...activeBaseConfig,
+      id: 'overview-v2',
+      name: `100% ${secondVendor?.shortName || 'Vendor B'}`,
       strategy: 'single_vendor_custom',
-      singleTargetVendorId: 'V-GLOBAL',
-      includedVendorIds: ['V-GLOBAL'],
-      enforceMandatoryQualityGate: true,
-      includeUnverifiedAssumptions: false,
-      usdToInrRate: 83.5,
-      applyGlobalFootnoteDiscount: true,
-      standardFreightOverridePct: null,
-      maxLeadTimeDaysFilter: 21,
+      singleTargetVendorId: secondVendor?.id || 'V-GLOBAL',
+      includedVendorIds: secondVendor ? [secondVendor.id] : [],
     },
     lineItems,
     effectiveVendorsForCalc,
     quoteCells,
     questions,
     responses,
-    exceptions
+    exceptions,
+    governanceSettings
   );
 
   const spendBenchmarkData = [
     { name: 'Baseline', lakhs: Number((totalBaselineValue / 100000).toFixed(2)), fill: '#A1A1AA' },
     {
-      name: '100% Apex',
-      lakhs: Number((singleApexScenario.totalProcurementCostInr / 100000).toFixed(2)),
+      name: `100% ${firstVendor?.shortName.split(' ')[0] || 'Apex'}`,
+      lakhs: Number((singleFirstScenario.totalProcurementCostInr / 100000).toFixed(2)),
       fill: '#52525B',
     },
     {
-      name: '100% Global',
-      lakhs: Number((singleGlobalScenario.totalProcurementCostInr / 100000).toFixed(2)),
+      name: `100% ${secondVendor?.shortName.split(' ')[0] || 'Global'}`,
+      lakhs: Number((singleSecondScenario.totalProcurementCostInr / 100000).toFixed(2)),
       fill: '#32323A',
     },
     {
-      name: 'Optimal Split',
+      name: 'Active Strategy',
       lakhs: Number((optimalSplit.totalProcurementCostInr / 100000).toFixed(2)),
       fill: '#6161F5',
     },
   ];
+
+  const lakhValues = spendBenchmarkData.map((d) => d.lakhs);
+  const minLakhs = Math.max(0, Math.floor(Math.min(...lakhValues) * 0.85));
+  const maxLakhs = Math.ceil(Math.max(...lakhValues, 10) * 1.05);
 
   return (
     <div className="space-y-6">
@@ -616,7 +630,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#E4E4E7" />
                 <XAxis
                   type="number"
-                  domain={[310, 390]}
+                  domain={[minLakhs, maxLakhs]}
                   tick={{ fontSize: 11, fill: '#71717A' }}
                   tickFormatter={(v) => `₹${v}L`}
                 />

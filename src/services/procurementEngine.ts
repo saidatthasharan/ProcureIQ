@@ -10,7 +10,47 @@ import {
   ScenarioVendorSummary,
   AnalystMessage,
   ExtractionException,
+  CommercialTerms,
+  GovernanceSettings,
+  ProcurementRole,
+  ApprovalStageId,
+  ApprovalSignoffStage,
+  AuditActionCategory,
+  AuditLogEntry,
 } from '../types/procurement';
+
+export const DEFAULT_GOVERNANCE_SETTINGS: GovernanceSettings = {
+  ocrThresholdPct: 85,
+  gstBaselinePct: 18,
+  blockHistoricalRates: true,
+};
+
+export const INITIAL_APPROVAL_STAGES: ApprovalSignoffStage[] = [
+  {
+    stageId: 'STAGE_1_BUYER',
+    stageOrder: 1,
+    requiredRole: 'category_buyer',
+    roleTitle: 'Stage 1: Category Lead Sign-Off',
+    defaultApproverName: 'Vikramaditya Rao (Category Lead)',
+    status: 'pending',
+  },
+  {
+    stageId: 'STAGE_2_HEAD',
+    stageOrder: 2,
+    requiredRole: 'procurement_head',
+    roleTitle: 'Stage 2: Head of Procurement Sign-Off',
+    defaultApproverName: 'Ananya Deshmukh (VP Procurement)',
+    status: 'pending',
+  },
+  {
+    stageId: 'STAGE_3_FINANCE',
+    stageOrder: 3,
+    requiredRole: 'finance_controller',
+    roleTitle: 'Stage 3: Finance Controller Sign-Off',
+    defaultApproverName: 'Rajeshwari Iyer (Plant Finance Controller)',
+    status: 'pending',
+  },
+];
 
 export function formatInr(amount: number, decimals = 0): string {
   return new Intl.NumberFormat('en-IN', {
@@ -63,7 +103,8 @@ export function calculateVendorQualification(
 export function getEffectiveCellPriceInr(
   cell: VendorQuoteCell,
   vendor: Vendor,
-  config?: Partial<ScenarioConfig>
+  config?: Partial<ScenarioConfig>,
+  governance: GovernanceSettings = DEFAULT_GOVERNANCE_SETTINGS
 ): {
   priceInr: number | null;
   isComparable: boolean;
@@ -80,13 +121,39 @@ export function getEffectiveCellPriceInr(
 
   const allowUnverified = config?.includeUnverifiedAssumptions ?? false;
 
-  // If cell is not comparable (blocked by historical ref, unknown unit, or conflicting values) and buyer hasn't verified it
-  if (!cell.isComparable && !cell.buyerVerified && !allowUnverified) {
-    return {
-      priceInr: null,
-      isComparable: false,
-      hasUnresolvedAssumption: true,
-    };
+  // Governance Setting 2: Historical Reference Policy
+  const isHistoricalCell = cell.validationStatus === 'historical_reference';
+  if (isHistoricalCell && !cell.buyerVerified) {
+    if (governance.blockHistoricalRates && !allowUnverified) {
+      return {
+        priceInr: null,
+        isComparable: false,
+        hasUnresolvedAssumption: true,
+      };
+    }
+  } else {
+    // Governance Setting 1: Minimum OCR & Layout Confidence Threshold
+    // Unverified cells below ocrThresholdPct are blocked unless buyerVerified or allowUnverified is explicitly enabled
+    if (
+      !cell.buyerVerified &&
+      !allowUnverified &&
+      cell.confidencePct < governance.ocrThresholdPct
+    ) {
+      return {
+        priceInr: null,
+        isComparable: false,
+        hasUnresolvedAssumption: true,
+      };
+    }
+
+    if (!cell.isComparable && !cell.buyerVerified && !allowUnverified) {
+      // Blocked by unknown unit or conflicting values and buyer hasn't verified it
+      return {
+        priceInr: null,
+        isComparable: false,
+        hasUnresolvedAssumption: true,
+      };
+    }
   }
 
   let baseInr = cell.normalisedUnitPriceInr ?? cell.provisionalUnitPriceInr;
@@ -95,37 +162,59 @@ export function getEffectiveCellPriceInr(
   }
 
   // Apply dynamic FX override for USD items (Global Corrugators items 001-005)
-  if (cell.rawCurrency === 'USD' && cell.rawQuotedPrice !== null) {
+  if (!cell.manualOverrideApplied && cell.rawCurrency === 'USD' && cell.rawQuotedPrice !== null) {
     const fxRate = config?.usdToInrRate ?? 83.5;
     const grossInr = cell.rawQuotedPrice * fxRate;
     const applyFootnote = config?.applyGlobalFootnoteDiscount ?? true;
     const discPct = applyFootnote ? cell.discountAppliedPct : 0;
     baseInr = Number((grossInr * (1 - discPct / 100)).toFixed(2));
-  } else if (vendor.id === 'V-GLOBAL') {
+  } else if (!cell.manualOverrideApplied && vendor.id === 'V-GLOBAL') {
     const applyFootnote = config?.applyGlobalFootnoteDiscount ?? true;
     if (!applyFootnote && cell.rawQuotedPrice !== null) {
       baseInr = cell.rawQuotedPrice;
     }
   }
 
+  // Apply GST baseline normalisation adjustment when vendor quoted inclusive of GST (e.g., Southern Box Mfg.)
+  const gstDivisor = 1 + governance.gstBaselinePct / 100;
+  if (
+    !cell.manualOverrideApplied &&
+    vendor.gstPolicy === 'Inclusive of 18% GST' &&
+    cell.rawQuotedPrice !== null &&
+    governance.gstBaselinePct !== 18
+  ) {
+    const freightPct =
+      config?.standardFreightOverridePct !== undefined &&
+      config.standardFreightOverridePct !== null
+        ? config.standardFreightOverridePct
+        : vendor.freightExtraPct;
+    const exGst = cell.rawQuotedPrice / gstDivisor;
+    baseInr = Number((exGst * (1 + freightPct / 100)).toFixed(2));
+  }
+
   // Apply freight override if configured for Ex-Works vendors
   if (
+    !cell.manualOverrideApplied &&
     config?.standardFreightOverridePct !== undefined &&
     config.standardFreightOverridePct !== null &&
     cell.freightAdjustmentPct > 0 &&
     cell.rawQuotedPrice !== null
   ) {
     if (vendor.id === 'V-PRIMEPACK') {
-      baseInr = Number((cell.rawQuotedPrice * (1 + config.standardFreightOverridePct / 100)).toFixed(2));
+      baseInr = Number(
+        (cell.rawQuotedPrice * (1 + config.standardFreightOverridePct / 100)).toFixed(2)
+      );
     } else if (vendor.id === 'V-SOUTHERN') {
-      const exGst = cell.rawQuotedPrice / 1.18;
+      const exGst = cell.rawQuotedPrice / gstDivisor;
       baseInr = Number((exGst * (1 + config.standardFreightOverridePct / 100)).toFixed(2));
     }
   }
 
   const hasAssumption =
     !cell.buyerVerified &&
-    (cell.validationStatus !== 'verified' || !cell.isComparable);
+    (cell.validationStatus !== 'verified' ||
+      !cell.isComparable ||
+      cell.confidencePct < governance.ocrThresholdPct);
 
   return {
     priceInr: Number(baseInr.toFixed(2)),
@@ -141,7 +230,8 @@ export function evaluateScenario(
   quoteCells: VendorQuoteCell[],
   questions: QuestionnaireQuestion[],
   responses: VendorQuestionnaireResponse[],
-  exceptions: ExtractionException[]
+  exceptions: ExtractionException[],
+  governance: GovernanceSettings = DEFAULT_GOVERNANCE_SETTINGS
 ): ScenarioResult {
   const vendorQualifications = new Map<string, boolean>();
   vendors.forEach((v) => {
@@ -179,7 +269,7 @@ export function evaluateScenario(
           coversAll = false;
           break;
         }
-        const eff = getEffectiveCellPriceInr(cell, v, config);
+        const eff = getEffectiveCellPriceInr(cell, v, config, governance);
         if (eff.priceInr === null) {
           coversAll = false;
           break;
@@ -207,7 +297,7 @@ export function evaluateScenario(
     for (const v of eligibleVendors) {
       const cell = quoteCells.find((c) => c.itemId === item.id && c.vendorId === v.id);
       if (!cell) continue;
-      const eff = getEffectiveCellPriceInr(cell, v, config);
+      const eff = getEffectiveCellPriceInr(cell, v, config, governance);
       if (eff.priceInr !== null) {
         candidateQuotes.push({
           vendor: v,
@@ -1221,3 +1311,630 @@ export function generateDeterministicAnalystResponse(
     ],
   };
 }
+
+// ============================================================================
+// RELEASE 1 — DOMAIN INTEGRITY, FINGERPRINTING, SEQUENTIAL APPROVALS & AUDIT
+// ============================================================================
+
+/**
+ * Scope A.6: When adding a new line item, automatically initialize quote cells
+ * for all active vendors so the 30xN matrix never has missing cell records.
+ */
+export function buildInitialQuoteCellsForNewLineItem(
+  item: LineItem,
+  vendors: Vendor[]
+): VendorQuoteCell[] {
+  return vendors.map((vendor) => ({
+    itemId: item.id,
+    vendorId: vendor.id,
+    quoted: false,
+    rawQuotedPrice: null,
+    rawCurrency: 'INR',
+    rawUom: item.standardUom,
+    conversionFactorToStandard: 1,
+    discountAppliedPct: 0,
+    freightAdjustmentPct: vendor.freightExtraPct ?? 0,
+    gstNormalisationAdjustmentPct: 0,
+    normalisedUnitPriceInr: null,
+    provisionalUnitPriceInr: null,
+    confidencePct: 0,
+    sourceReference: `${vendor.documentFileName} (Added post-tender SKU ${item.id})`,
+    sourceSnippet: `Awaiting supplier addendum quote for newly added line item ${item.id} (${item.description}).`,
+    validationStatus: 'missing',
+    buyerVerified: false,
+    isComparable: false,
+    exceptionNote: 'Line item added to RFQ scope; awaiting supplier quotation addendum.',
+  }));
+}
+
+/**
+ * Scope A.7: When inviting a new vendor, automatically initialize all required
+ * quotation cells across all line items and all 12 questionnaire response records.
+ */
+export function buildInitialRecordsForInvitedVendor(
+  vendor: Vendor,
+  lineItems: LineItem[],
+  questions: QuestionnaireQuestion[],
+  simulateQuotedPrices = true
+): {
+  quoteCells: VendorQuoteCell[];
+  questionnaireResponses: VendorQuestionnaireResponse[];
+} {
+  const quoteCells: VendorQuoteCell[] = lineItems.map((item, idx) => {
+    if (!simulateQuotedPrices) {
+      return {
+        itemId: item.id,
+        vendorId: vendor.id,
+        quoted: false,
+        rawQuotedPrice: null,
+        rawCurrency: 'INR',
+        rawUom: item.standardUom,
+        conversionFactorToStandard: 1,
+        discountAppliedPct: 0,
+        freightAdjustmentPct: vendor.freightExtraPct ?? 0,
+        gstNormalisationAdjustmentPct: 0,
+        normalisedUnitPriceInr: null,
+        provisionalUnitPriceInr: null,
+        confidencePct: 0,
+        sourceReference: `${vendor.documentFileName} · Row ${idx + 1}`,
+        sourceSnippet: `Awaiting quotation extraction for ${item.id}.`,
+        validationStatus: 'missing',
+        buyerVerified: false,
+        isComparable: false,
+      };
+    }
+
+    const factor = 0.94 + ((idx % 5) * 0.015);
+    const unitRate = Number((item.baselineUnitPriceInr * factor).toFixed(2));
+    return {
+      itemId: item.id,
+      vendorId: vendor.id,
+      quoted: true,
+      rawQuotedPrice: unitRate,
+      rawCurrency: 'INR',
+      rawUom: item.standardUom,
+      conversionFactorToStandard: 1,
+      discountAppliedPct: vendor.footnoteDiscountPct ?? 0,
+      freightAdjustmentPct: vendor.freightExtraPct ?? 0,
+      gstNormalisationAdjustmentPct: 0,
+      normalisedUnitPriceInr: unitRate,
+      provisionalUnitPriceInr: unitRate,
+      confidencePct: vendor.extractionConfidencePct || 94,
+      sourceReference: `${vendor.documentFileName} · Row ${idx + 1}`,
+      sourceSnippet: `${item.id} (${item.description}): Quoted ₹${unitRate.toFixed(2)} / ${item.standardUom} (${vendor.freightPolicy})`,
+      validationStatus: 'verified',
+      buyerVerified: false,
+      isComparable: true,
+    };
+  });
+
+  const questionnaireResponses: VendorQuestionnaireResponse[] = questions.map((q) => ({
+    questionId: q.id,
+    vendorId: vendor.id,
+    answerText: `Confirmed compliance with ${q.questionText} (${q.minimumRequirementDescription}).`,
+    evidenceDocument: `${vendor.shortName}_Qualification_Dossier_2026.pdf`,
+    scoreOutOf100: 88,
+    passedMandatoryCheck: true,
+    buyerVerified: true,
+  }));
+
+  return { quoteCells, questionnaireResponses };
+}
+
+/**
+ * Scope D: Preserve original normalisation formula price when applying a manual
+ * override so that it can be restored cleanly at any time.
+ */
+export function applyManualCellOverride(
+  cell: VendorQuoteCell,
+  newPriceInr?: number
+): VendorQuoteCell {
+  const currentFormulaPrice =
+    cell.originalNormalisedUnitPriceInr !== undefined
+      ? cell.originalNormalisedUnitPriceInr
+      : cell.normalisedUnitPriceInr ?? cell.provisionalUnitPriceInr;
+
+  const originalStatus = cell.originalValidationStatus ?? cell.validationStatus;
+  const originalComp =
+    cell.originalIsComparable !== undefined ? cell.originalIsComparable : cell.isComparable;
+
+  const resolvedPrice =
+    newPriceInr !== undefined
+      ? Number(newPriceInr.toFixed(2))
+      : cell.normalisedUnitPriceInr ?? cell.provisionalUnitPriceInr ?? 0;
+
+  const isManualDiff =
+    newPriceInr !== undefined &&
+    currentFormulaPrice !== null &&
+    Math.abs(newPriceInr - currentFormulaPrice) > 0.001;
+
+  return {
+    ...cell,
+    originalNormalisedUnitPriceInr: currentFormulaPrice,
+    originalValidationStatus: originalStatus,
+    originalIsComparable: originalComp,
+    manualOverrideApplied: Boolean(cell.manualOverrideApplied || isManualDiff),
+    normalisedUnitPriceInr: resolvedPrice,
+    buyerVerified: true,
+    isComparable: true,
+    validationStatus: 'buyer_verified',
+  };
+}
+
+/**
+ * Scope D: Restore a manually overridden cell back to its original deterministic
+ * normalisation formula value.
+ */
+export function restoreCellToOriginalFormula(cell: VendorQuoteCell): VendorQuoteCell {
+  if (cell.originalNormalisedUnitPriceInr === undefined) {
+    return {
+      ...cell,
+      manualOverrideApplied: false,
+    };
+  }
+
+  return {
+    ...cell,
+    normalisedUnitPriceInr: cell.originalNormalisedUnitPriceInr,
+    validationStatus: cell.originalValidationStatus ?? 'verified',
+    isComparable: cell.originalIsComparable ?? true,
+    manualOverrideApplied: false,
+    buyerVerified: false,
+  };
+}
+
+/**
+ * Scope D: Validate scenario configuration and result before allowing it to be
+ * locked/promoted as an active Award Recommendation.
+ */
+export function validateScenarioForAwardLock(
+  config: ScenarioConfig,
+  result: ScenarioResult
+): {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+} {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  if (config.includedVendorIds.length === 0) {
+    errors.push('Cannot lock award: Zero vendors are selected in the scenario pool.');
+  }
+
+  if (result.eligibleVendorsCount === 0) {
+    errors.push(
+      'Cannot lock award: Zero eligible vendors match the active quality gate, extraction status, and lead-time constraints.'
+    );
+  }
+
+  if (result.awardedLineItemsCount === 0) {
+    errors.push(
+      'Cannot lock award: Zero line items have been allocated to any supplier.'
+    );
+  }
+
+  if (config.usdToInrRate <= 0 || Number.isNaN(config.usdToInrRate)) {
+    errors.push('Invalid USD/INR exchange rate assumption.');
+  }
+
+  if (config.maxLeadTimeDaysFilter < 1) {
+    errors.push('Invalid maximum delivery lead-time constraint.');
+  }
+
+  if (result.unallocatedLineItemsCount > 0) {
+    warnings.push(
+      `${result.unallocatedLineItemsCount} line item(s) remain unallocated and fall back to baseline reserve.`
+    );
+  }
+
+  if (result.qualityComplianceStatus !== '100% Compliant') {
+    warnings.push(
+      'Mandatory quality gate override is active: at least one disqualified supplier is allocated spend.'
+    );
+  }
+
+  if (result.unresolvedExceptionsIncludedCount > 0) {
+    warnings.push(
+      `${result.unresolvedExceptionsIncludedCount} awarded cell(s) include unverified assumptions or open exceptions.`
+    );
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+  };
+}
+
+export const FINGERPRINT_ALGORITHM_VERSION = 'v2-sha256' as const;
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+/**
+ * Pure synchronous RFC-6234 SHA-256 implementation compatible with both browser and Node.js runtimes.
+ */
+export function sha256Hex(input: string): string {
+  const utf8 = new TextEncoder().encode(input);
+  const bitLen = utf8.length * 8;
+  const totalBytes = Math.ceil((utf8.length + 9) / 64) * 64;
+  const buf = new Uint8Array(totalBytes);
+  buf.set(utf8);
+  buf[utf8.length] = 0x80;
+
+  const view = new DataView(buf.buffer);
+  const highBits = Math.floor(bitLen / 0x100000000);
+  const lowBits = bitLen >>> 0;
+  view.setUint32(totalBytes - 8, highBits, false);
+  view.setUint32(totalBytes - 4, lowBits, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+  const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
+
+  for (let offset = 0; offset < totalBytes; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15]!, 7) ^ rotr(w[i - 15]!, 18) ^ (w[i - 15]! >>> 3);
+      const s1 = rotr(w[i - 2]!, 17) ^ rotr(w[i - 2]!, 19) ^ (w[i - 2]! >>> 10);
+      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i]! + w[i]!) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((v) => (v >>> 0).toString(16).padStart(8, '0'))
+    .join('');
+}
+
+export function isLegacyOrUnsupportedFingerprint(fp: string): boolean {
+  return !fp.startsWith('FP-V2-SHA256-') || fp.length !== 'FP-V2-SHA256-'.length + 64;
+}
+
+/**
+ * Scope B.6: Compute a versioned, deterministic SHA-256 fingerprint of the complete
+ * award decision snapshot covering canonicalised award inputs:
+ * - RFQ and line-item versions (quantities, baselines, UOMs, approval status)
+ * - Vendor allocations & final calculated award amounts
+ * - Verified quotation values & commercial overrides
+ * - Commercial terms
+ * - FX, freight, and governance assumptions
+ * - Qualification results & mandatory gates
+ * - Scenario parameters
+ */
+export function computeAwardDecisionFingerprint(params: {
+  lineItems: LineItem[];
+  vendors: Vendor[];
+  quoteCells: VendorQuoteCell[];
+  questions: QuestionnaireQuestion[];
+  responses: VendorQuestionnaireResponse[];
+  commercialTerms: CommercialTerms;
+  governanceSettings: GovernanceSettings;
+  scenarioConfig: ScenarioConfig;
+  scenarioResult: ScenarioResult;
+}): string {
+  const {
+    lineItems,
+    vendors,
+    quoteCells,
+    questions,
+    responses,
+    commercialTerms,
+    governanceSettings,
+    scenarioConfig,
+    scenarioResult,
+  } = params;
+
+  const canonicalObject = {
+    algorithmVersion: FINGERPRINT_ALGORITHM_VERSION,
+    lineItems: [...lineItems]
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((li) => ({
+        id: li.id,
+        quantity: li.quantity,
+        standardUom: li.standardUom,
+        baselineUnitPriceInr: Number(li.baselineUnitPriceInr.toFixed(2)),
+        targetDeliveryDays: li.targetDeliveryDays,
+        approvalStatus: li.approvalStatus,
+      })),
+    allocations: [...scenarioResult.itemAllocations]
+      .sort((a, b) => a.itemId.localeCompare(b.itemId))
+      .map((a) => ({
+        itemId: a.itemId,
+        awardedVendorId: a.awardedVendorId ?? null,
+        unitPriceInr: a.unitPriceInr !== null ? Number(a.unitPriceInr.toFixed(2)) : null,
+        totalLineCostInr: Number(a.totalLineCostInr.toFixed(2)),
+      })),
+    quoteCells: [...quoteCells]
+      .filter((c) => c.quoted)
+      .sort((a, b) => `${a.itemId}:${a.vendorId}`.localeCompare(`${b.itemId}:${b.vendorId}`))
+      .map((c) => ({
+        itemId: c.itemId,
+        vendorId: c.vendorId,
+        rawQuotedPrice: c.rawQuotedPrice,
+        rawCurrency: c.rawCurrency,
+        rawUom: c.rawUom,
+        normalisedUnitPriceInr:
+          c.normalisedUnitPriceInr !== null ? Number(c.normalisedUnitPriceInr.toFixed(2)) : null,
+        buyerVerified: c.buyerVerified,
+        isComparable: c.isComparable,
+        manualOverrideApplied: Boolean(c.manualOverrideApplied),
+      })),
+    commercialTerms: {
+      rfqTitle: commercialTerms.rfqTitle,
+      deliveryDays: commercialTerms.deliveryDays,
+      paymentDays: commercialTerms.paymentDays,
+      incoterms: commercialTerms.incoterms,
+      quoteValidityDays: commercialTerms.quoteValidityDays,
+      warrantyAndDefectLiability: commercialTerms.warrantyAndDefectLiability,
+      scopeSummary: commercialTerms.scopeSummary,
+    },
+    governanceSettings: {
+      ocrThresholdPct: governanceSettings.ocrThresholdPct,
+      gstBaselinePct: governanceSettings.gstBaselinePct,
+      blockHistoricalRates: governanceSettings.blockHistoricalRates,
+    },
+    scenarioConfig: {
+      strategy: scenarioConfig.strategy,
+      singleTargetVendorId: scenarioConfig.singleTargetVendorId ?? null,
+      includedVendorIds: [...scenarioConfig.includedVendorIds].sort(),
+      enforceMandatoryQualityGate: scenarioConfig.enforceMandatoryQualityGate,
+      includeUnverifiedAssumptions: scenarioConfig.includeUnverifiedAssumptions,
+      usdToInrRate: Number(scenarioConfig.usdToInrRate.toFixed(4)),
+      applyGlobalFootnoteDiscount: scenarioConfig.applyGlobalFootnoteDiscount,
+      standardFreightOverridePct: scenarioConfig.standardFreightOverridePct ?? null,
+      maxLeadTimeDaysFilter: scenarioConfig.maxLeadTimeDaysFilter,
+    },
+    qualifications: [...vendors]
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((v) => {
+        const q = calculateVendorQualification(v.id, questions, responses);
+        return {
+          vendorId: v.id,
+          processingStatus: v.processingStatus,
+          passedAllMandatory: q.passedAllMandatory,
+          weightedScore: q.weightedScore,
+        };
+      }),
+    totals: {
+      totalProcurementCostInr: Number(scenarioResult.totalProcurementCostInr.toFixed(2)),
+      totalSavingsInr: Number(scenarioResult.totalSavingsInr.toFixed(2)),
+      awardedLineItemsCount: scenarioResult.awardedLineItemsCount,
+      unallocatedLineItemsCount: scenarioResult.unallocatedLineItemsCount,
+    },
+  };
+
+  const canonicalPayload = JSON.stringify(canonicalObject);
+  const digestHex = sha256Hex(canonicalPayload).toUpperCase();
+  return `FP-V2-SHA256-${digestHex}`;
+}
+
+/**
+ * Scope B.1–B.4: Execute sequential 3-stage approval sign-off with role enforcement
+ * and scenario safety validation.
+ */
+export function executeSequentialApprovalSignoff(params: {
+  stages: ApprovalSignoffStage[];
+  targetStageId: ApprovalStageId;
+  actorName: string;
+  actorRole: ProcurementRole;
+  currentFingerprint: string;
+  scenarioConfig: ScenarioConfig;
+  scenarioResult: ScenarioResult;
+  comment?: string;
+}): {
+  success: boolean;
+  error?: string;
+  updatedStages: ApprovalSignoffStage[];
+} {
+  const {
+    stages,
+    targetStageId,
+    actorName,
+    actorRole,
+    currentFingerprint,
+    scenarioConfig,
+    scenarioResult,
+    comment,
+  } = params;
+
+  const lockCheck = validateScenarioForAwardLock(scenarioConfig, scenarioResult);
+  if (!lockCheck.valid) {
+    return {
+      success: false,
+      error: lockCheck.errors[0] || 'Scenario is not valid for award approval.',
+      updatedStages: stages,
+    };
+  }
+
+  const targetStage = stages.find((s) => s.stageId === targetStageId);
+  if (!targetStage) {
+    return {
+      success: false,
+      error: `Unknown approval stage: ${targetStageId}`,
+      updatedStages: stages,
+    };
+  }
+
+  // Role authorization check
+  if (actorRole !== targetStage.requiredRole) {
+    return {
+      success: false,
+      error: `Unauthorized role "${actorRole}" for ${targetStage.roleTitle}. Requires role "${targetStage.requiredRole}".`,
+      updatedStages: stages,
+    };
+  }
+
+  // Sequential prerequisite check
+  if (targetStage.stageOrder === 2) {
+    const stage1 = stages.find((s) => s.stageOrder === 1);
+    if (!stage1 || stage1.status !== 'approved') {
+      return {
+        success: false,
+        error: 'Sequential approval violation: Stage 1 (Category Lead) must be approved before Stage 2 (Head of Procurement).',
+        updatedStages: stages,
+      };
+    }
+  }
+
+  if (targetStage.stageOrder === 3) {
+    const stage1 = stages.find((s) => s.stageOrder === 1);
+    const stage2 = stages.find((s) => s.stageOrder === 2);
+    if (!stage1 || stage1.status !== 'approved' || !stage2 || stage2.status !== 'approved') {
+      return {
+        success: false,
+        error: 'Sequential approval violation: Stage 1 and Stage 2 must both be approved before Stage 3 (Finance Controller).',
+        updatedStages: stages,
+      };
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const updatedStages = stages.map((stage) => {
+    if (stage.stageId !== targetStageId) return stage;
+    return {
+      ...stage,
+      status: 'approved' as const,
+      approvedBy: actorName,
+      approvedAt: nowIso,
+      approvedFingerprint: currentFingerprint,
+      staleReason: undefined,
+      comment: comment || 'Approved against verified SHA-256 award fingerprint.',
+    };
+  });
+
+  return {
+    success: true,
+    updatedStages,
+  };
+}
+
+/**
+ * Scope B.5, B.7, B.8: Detect post-approval mutations or legacy v1 fingerprint versions
+ * by comparing the active SHA-256 award fingerprint against each approved stage's recorded fingerprint.
+ * Marks affected stages as 'stale' so re-approval is strictly required.
+ */
+export function reconcileApprovalsWithFingerprint(
+  stages: ApprovalSignoffStage[],
+  currentFingerprint: string,
+  changeReason = 'Material change detected in award snapshot after approval.'
+): {
+  stages: ApprovalSignoffStage[];
+  invalidatedStageIds: ApprovalStageId[];
+} {
+  const invalidatedStageIds: ApprovalStageId[] = [];
+
+  const nextStages = stages.map((stage) => {
+    if (stage.status === 'approved' && stage.approvedFingerprint) {
+      const isLegacy = isLegacyOrUnsupportedFingerprint(stage.approvedFingerprint);
+      if (isLegacy || stage.approvedFingerprint !== currentFingerprint) {
+        invalidatedStageIds.push(stage.stageId);
+        const detail = isLegacy
+          ? `Legacy fingerprint version (${stage.approvedFingerprint}) upgraded to ${FINGERPRINT_ALGORITHM_VERSION}; re-approval required.`
+          : `${changeReason} (Approved fingerprint ${stage.approvedFingerprint} != Current ${currentFingerprint})`;
+        return {
+          ...stage,
+          status: 'stale' as const,
+          staleReason: detail,
+        };
+      }
+    }
+    return stage;
+  });
+
+  return {
+    stages: nextStages,
+    invalidatedStageIds,
+  };
+}
+
+/**
+ * Scope C: Central mutation/audit event factory.
+ * Explicitly tags client-side events as 'temporary_in_memory' and marks reversals
+ * as compensating events without deleting historical records.
+ */
+let auditSequenceCounter = 1000;
+
+export function createAuditLogEntry(params: {
+  actorIdentity: string;
+  roleContext: ProcurementRole;
+  category: AuditActionCategory;
+  actionTitle: string;
+  targetEntity: string;
+  previousValue: string;
+  newValue: string;
+  reasonOrComment?: string;
+  storageType?: 'temporary_in_memory' | 'persistent_server';
+  isCompensatingEvent?: boolean;
+}): AuditLogEntry {
+  auditSequenceCounter += 1;
+  return {
+    id: `AUD-${Date.now()}-${auditSequenceCounter}`,
+    timestamp: new Date().toISOString(),
+    actorIdentity: params.actorIdentity,
+    roleContext: params.roleContext,
+    category: params.category,
+    actionTitle: params.actionTitle,
+    targetEntity: params.targetEntity,
+    previousValue: params.previousValue,
+    newValue: params.newValue,
+    reasonOrComment: params.reasonOrComment,
+    storageType: params.storageType ?? 'temporary_in_memory',
+    isCompensatingEvent: params.isCompensatingEvent ?? false,
+  };
+}
+

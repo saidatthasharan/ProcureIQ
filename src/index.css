@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   :root {
@@ -29,9 +30,64 @@
   }
 }
 
+/* Split-brain-safe Dark Mode semantic surface overrides for Linear / Stripe / Vercel aesthetic */
+.dark body,
+.dark .bg-\[\#FAFAFC\] {
+  background-color: #0B0D13 !important;
+  color: #F4F4F5 !important;
+}
+
+.dark .bg-white {
+  background-color: #12151E !important;
+}
+
+.dark .bg-zinc-50,
+.dark .bg-zinc-50\/80,
+.dark .bg-zinc-50\/60,
+.dark .bg-zinc-50\/50,
+.dark .bg-zinc-50\/40 {
+  background-color: #171B26 !important;
+}
+
+.dark .bg-zinc-100,
+.dark .bg-zinc-100\/80 {
+  background-color: #1E2330 !important;
+}
+
+.dark .border-zinc-200,
+.dark .border-zinc-200\/80,
+.dark .border-zinc-100,
+.dark .border-zinc-300 {
+  border-color: #262B3A !important;
+}
+
+.dark .divide-zinc-100 > :not([hidden]) ~ :not([hidden]),
+.dark .divide-zinc-200 > :not([hidden]) ~ :not([hidden]) {
+  border-color: #222736 !important;
+}
+
+.dark .text-zinc-900,
+.dark .text-zinc-800 {
+  color: #F4F4F5 !important;
+}
+
+.dark .text-zinc-700,
+.dark .text-zinc-600 {
+  color: #A1A8B8 !important;
+}
+
+.dark .text-zinc-500,
+.dark .text-zinc-400 {
+  color: #7D8597 !important;
+}
+
 /* Sticky column subtle shadow for enterprise comparison matrix */
 .sticky-col-shadow {
   box-shadow: 2px 0 5px -2px rgba(15, 23, 42, 0.06);
+}
+
+.dark .sticky-col-shadow {
+  box-shadow: 2px 0 8px -2px rgba(0, 0, 0, 0.45);
 }
 
 /* Minimal enterprise scrollbars */
@@ -47,6 +103,10 @@
 ::-webkit-scrollbar-thumb {
   background: #D4D4D8;
   border-radius: 3px;
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: #2E3446;
 }
 
 ::-webkit-scrollbar-thumb:hover {

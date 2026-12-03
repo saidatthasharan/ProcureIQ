@@ -17,6 +17,8 @@ import {
   PackagingCategory,
   QuestionnaireQuestion,
   Vendor,
+  CommercialTerms,
+  DocumentFormat,
 } from '../types/procurement';
 import { PROJECT_METADATA } from '../data/seedData';
 import { formatInr, formatLakhs } from '../services/procurementEngine';
@@ -26,8 +28,19 @@ interface RfxWorkspaceViewProps {
   lineItems: LineItem[];
   questions: QuestionnaireQuestion[];
   vendors: Vendor[];
+  commercialTerms: CommercialTerms;
+  onUpdateCommercialTerms: (updated: CommercialTerms) => void;
   onUpdateLineItem: (updated: LineItem) => void;
   onAddLineItem: (newItem: LineItem) => void;
+  onInviteVendor: (newVendorInput: {
+    name: string;
+    location: string;
+    contactPerson: string;
+    contactEmail: string;
+    documentFormat: DocumentFormat;
+    deliveryLeadTimeDays: number;
+    paymentTermsQuoted: string;
+  }) => void;
   onApproveAllItems: () => void;
   onToggleMandatoryQuestion: (questionId: string) => void;
   onNotify: (message: string, type?: 'success' | 'info' | 'warning') => void;
@@ -51,8 +64,11 @@ export const RfxWorkspaceView: React.FC<RfxWorkspaceViewProps> = ({
   lineItems,
   questions,
   vendors,
+  commercialTerms,
+  onUpdateCommercialTerms,
   onUpdateLineItem,
   onAddLineItem,
+  onInviteVendor,
   onApproveAllItems,
   onToggleMandatoryQuestion,
   onNotify,
@@ -84,13 +100,19 @@ export const RfxWorkspaceView: React.FC<RfxWorkspaceViewProps> = ({
   const [showPreviewModal, setShowPreviewModal] = useState(false);
   const [showInviteModal, setShowInviteModal] = useState(false);
 
-  // Commercial conditions state
-  const [rfqTitle, setRfqTitle] = useState(PROJECT_METADATA.name);
-  const [deliveryDays, setDeliveryDays] = useState(PROJECT_METADATA.deliveryRequirementDays);
-  const [paymentDays, setPaymentDays] = useState(PROJECT_METADATA.paymentTermsDays);
-  const [scopeSummary, setScopeSummary] = useState(
-    'Annual rate contract for 30 corrugated packaging SKUs (5-ply heavy export cartons, 3-ply mailers, UN-4G hazardous boxes, edge protectors, honeycomb pads, kraft rolls, and interlocking partitions) delivered DDP to TSIIC Pashamylaram Plant, Hyderabad.'
-  );
+  // Invite vendor form state
+  const [inviteName, setInviteName] = useState('');
+  const [inviteLocation, setInviteLocation] = useState('Hyderabad, TS');
+  const [inviteContact, setInviteContact] = useState('');
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteFormat, setInviteFormat] = useState<DocumentFormat>('Excel (.xlsx)');
+  const [inviteLeadTime, setInviteLeadTime] = useState(14);
+
+  // Commercial conditions bound directly to central commercialTerms prop
+  const rfqTitle = commercialTerms.rfqTitle;
+  const deliveryDays = commercialTerms.deliveryDays;
+  const paymentDays = commercialTerms.paymentDays;
+  const scopeSummary = commercialTerms.scopeSummary;
 
   // New line item form state
   const [newDesc, setNewDesc] = useState('');
@@ -133,9 +155,10 @@ export const RfxWorkspaceView: React.FC<RfxWorkspaceViewProps> = ({
       onApproveAllItems();
       replyText = `Transitioned all ${lineItems.length} line items to Buyer-Approved status.`;
     } else if (clean.toLowerCase().includes('cobb60') || clean.toLowerCase().includes('moisture')) {
-      setScopeSummary(
-        (prev) => `${prev} Enforced Cobb60 < 25 g/m² monsoon moisture-barrier specification on export master cartons.`
-      );
+      onUpdateCommercialTerms({
+        ...commercialTerms,
+        scopeSummary: `${commercialTerms.scopeSummary} Enforced Cobb60 < 25 g/m² monsoon moisture-barrier specification on export master cartons.`,
+      });
       replyText = 'Updated Procurement Scope with Cobb60 < 25 g/m² moisture-barrier test requirement.';
     } else if (clean.toLowerCase().includes('mandatory') || clean.toLowerCase().includes('bursting')) {
       setActiveRightTab('questionnaire');
@@ -181,7 +204,7 @@ export const RfxWorkspaceView: React.FC<RfxWorkspaceViewProps> = ({
     onAddLineItem(item);
     setShowAddModal(false);
     setNewDesc('');
-    onNotify(`Added line item ${id} (${item.description}) to RFx scope.`, 'success');
+    onNotify(`Added line item ${id} (${item.description}) and initialised quote cells for all ${vendors.length} vendors.`, 'success');
   };
 
   return (
@@ -546,8 +569,13 @@ export const RfxWorkspaceView: React.FC<RfxWorkspaceViewProps> = ({
                     <label className="block text-slate-500 mb-1">Project Title</label>
                     <input
                       type="text"
-                      value={rfqTitle}
-                      onChange={(e) => setRfqTitle(e.target.value)}
+                      value={commercialTerms.rfqTitle}
+                      onChange={(e) =>
+                        onUpdateCommercialTerms({
+                          ...commercialTerms,
+                          rfqTitle: e.target.value,
+                        })
+                      }
                       className="w-full px-3 py-1.5 border border-slate-300 rounded-md"
                     />
                   </div>
@@ -557,8 +585,13 @@ export const RfxWorkspaceView: React.FC<RfxWorkspaceViewProps> = ({
                     </label>
                     <input
                       type="number"
-                      value={deliveryDays}
-                      onChange={(e) => setDeliveryDays(Number(e.target.value))}
+                      value={commercialTerms.deliveryDays}
+                      onChange={(e) =>
+                        onUpdateCommercialTerms({
+                          ...commercialTerms,
+                          deliveryDays: Number(e.target.value),
+                        })
+                      }
                       className="w-full px-3 py-1.5 font-mono border border-slate-300 rounded-md"
                     />
                   </div>
@@ -568,9 +601,62 @@ export const RfxWorkspaceView: React.FC<RfxWorkspaceViewProps> = ({
                     </label>
                     <input
                       type="number"
-                      value={paymentDays}
-                      onChange={(e) => setPaymentDays(Number(e.target.value))}
+                      value={commercialTerms.paymentDays}
+                      onChange={(e) =>
+                        onUpdateCommercialTerms({
+                          ...commercialTerms,
+                          paymentDays: Number(e.target.value),
+                        })
+                      }
                       className="w-full px-3 py-1.5 font-mono border border-slate-300 rounded-md"
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <div>
+                    <label className="block text-slate-500 mb-1">Incoterms</label>
+                    <input
+                      type="text"
+                      value={commercialTerms.incoterms}
+                      onChange={(e) =>
+                        onUpdateCommercialTerms({
+                          ...commercialTerms,
+                          incoterms: e.target.value,
+                        })
+                      }
+                      className="w-full px-3 py-1.5 border border-slate-300 rounded-md"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-500 mb-1">
+                      Quote Validity (Days)
+                    </label>
+                    <input
+                      type="number"
+                      value={commercialTerms.quoteValidityDays}
+                      onChange={(e) =>
+                        onUpdateCommercialTerms({
+                          ...commercialTerms,
+                          quoteValidityDays: Number(e.target.value),
+                        })
+                      }
+                      className="w-full px-3 py-1.5 font-mono border border-slate-300 rounded-md"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-500 mb-1">
+                      Warranty & Defect Liability
+                    </label>
+                    <input
+                      type="text"
+                      value={commercialTerms.warrantyAndDefectLiability}
+                      onChange={(e) =>
+                        onUpdateCommercialTerms({
+                          ...commercialTerms,
+                          warrantyAndDefectLiability: e.target.value,
+                        })
+                      }
+                      className="w-full px-3 py-1.5 border border-slate-300 rounded-md"
                     />
                   </div>
                 </div>
@@ -580,15 +666,20 @@ export const RfxWorkspaceView: React.FC<RfxWorkspaceViewProps> = ({
                   </label>
                   <textarea
                     rows={4}
-                    value={scopeSummary}
-                    onChange={(e) => setScopeSummary(e.target.value)}
+                    value={commercialTerms.scopeSummary}
+                    onChange={(e) =>
+                      onUpdateCommercialTerms({
+                        ...commercialTerms,
+                        scopeSummary: e.target.value,
+                      })
+                    }
                     className="w-full p-3 border border-slate-300 rounded-md leading-relaxed"
                   />
                 </div>
                 <div className="flex justify-end">
                   <button
                     onClick={() =>
-                      onNotify('Saved RFx scope and commercial terms.', 'success')
+                      onNotify('Saved RFx scope and commercial terms to central application state.', 'success')
                     }
                     className="px-4 py-1.5 text-xs font-medium text-white bg-[#6161F5] hover:bg-[#4F4FE0] rounded-md cursor-pointer"
                   >
@@ -847,6 +938,7 @@ export const RfxWorkspaceView: React.FC<RfxWorkspaceViewProps> = ({
                 <div className="pt-2 flex flex-wrap gap-4 text-slate-700 font-mono text-[11px]">
                   <span>Delivery: DDP &le;{deliveryDays}d</span>
                   <span>Payment: Net {paymentDays}d</span>
+                  <span>Incoterms: {commercialTerms.incoterms}</span>
                   <span>Baseline: {formatInr(totalBaselineBudget)}</span>
                   <span>Items: {lineItems.length}</span>
                 </div>
@@ -877,43 +969,148 @@ export const RfxWorkspaceView: React.FC<RfxWorkspaceViewProps> = ({
       {/* Invite Vendors Modal */}
       {showInviteModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/30 p-4">
-          <div className="bg-white rounded-lg border border-slate-200 max-w-md w-full p-6 space-y-4 shadow-xl">
-            <h3 className="text-sm font-semibold text-slate-900">
-              Invited Suppliers ({vendors.length})
-            </h3>
-            <p className="text-xs text-slate-500">
-              All 5 pre-qualified suppliers are registered on {PROJECT_METADATA.rfqReference}:
-            </p>
-            <ul className="space-y-2 text-xs">
+          <div className="bg-white rounded-lg border border-slate-200 max-w-lg w-full p-6 space-y-4 shadow-xl">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <h3 className="text-sm font-semibold text-slate-900">
+                Invited Suppliers ({vendors.length}) & Invite New Vendor
+              </h3>
+              <button
+                onClick={() => setShowInviteModal(false)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <ul className="space-y-1.5 text-xs max-h-40 overflow-y-auto">
               {vendors.map((v) => (
                 <li
                   key={v.id}
-                  className="flex items-center justify-between p-2.5 bg-slate-50 rounded border border-slate-200"
+                  className="flex items-center justify-between p-2 bg-slate-50 rounded border border-slate-200"
                 >
-                  <span className="font-medium text-slate-900">{v.name}</span>
+                  <span className="font-medium text-slate-900">
+                    {v.name} <span className="text-slate-400">({v.location})</span>
+                  </span>
                   <span className="text-emerald-700 font-mono text-[11px]">
-                    Response Logged
+                    {v.itemsQuotedCount}/{lineItems.length} SKUs
                   </span>
                 </li>
               ))}
             </ul>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                onClick={() => setShowInviteModal(false)}
-                className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-md cursor-pointer"
-              >
-                Close
-              </button>
-              <button
-                onClick={() => {
-                  setShowInviteModal(false);
-                  onNotify('Dispatched specification addendum to all 5 suppliers.', 'success');
-                }}
-                className="px-4 py-1.5 text-xs font-medium text-white bg-[#6161F5] hover:bg-[#4F4FE0] rounded-md cursor-pointer"
-              >
-                Dispatch Addendum
-              </button>
-            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!inviteName.trim()) return;
+                onInviteVendor({
+                  name: inviteName.trim(),
+                  location: inviteLocation.trim() || 'Hyderabad, TS',
+                  contactPerson: inviteContact.trim() || 'Sourcing Desk',
+                  contactEmail:
+                    inviteEmail.trim() ||
+                    `rfq@${inviteName.toLowerCase().replace(/[^a-z0-9]/g, '')}.in`,
+                  documentFormat: inviteFormat,
+                  deliveryLeadTimeDays: Number(inviteLeadTime) || 14,
+                  paymentTermsQuoted: `Net ${commercialTerms.paymentDays} Days`,
+                });
+                setInviteName('');
+                setInviteContact('');
+                setInviteEmail('');
+                setShowInviteModal(false);
+              }}
+              className="pt-3 border-t border-slate-200 space-y-3 text-xs"
+            >
+              <div className="font-semibold text-slate-800">Invite Additional Supplier</div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-slate-500 mb-1">Company Name *</label>
+                  <input
+                    type="text"
+                    placeholder="e.g., Deccan Kraft & Cartons"
+                    value={inviteName}
+                    onChange={(e) => setInviteName(e.target.value)}
+                    className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-500 mb-1">Plant Location</label>
+                  <input
+                    type="text"
+                    value={inviteLocation}
+                    onChange={(e) => setInviteLocation(e.target.value)}
+                    className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-500 mb-1">Contact Person</label>
+                  <input
+                    type="text"
+                    placeholder="e.g., Suresh Reddy"
+                    value={inviteContact}
+                    onChange={(e) => setInviteContact(e.target.value)}
+                    className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-500 mb-1">Contact Email</label>
+                  <input
+                    type="email"
+                    placeholder="tenders@deccankraft.in"
+                    value={inviteEmail}
+                    onChange={(e) => setInviteEmail(e.target.value)}
+                    className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-500 mb-1">Submission Format</label>
+                  <select
+                    value={inviteFormat}
+                    onChange={(e) => setInviteFormat(e.target.value as DocumentFormat)}
+                    className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md"
+                  >
+                    <option value="Excel (.xlsx)">Excel (.xlsx)</option>
+                    <option value="PDF (.pdf)">PDF (.pdf)</option>
+                    <option value="Word (.docx)">Word (.docx)</option>
+                    <option value="Email (.eml)">Email (.eml)</option>
+                    <option value="Image (.jpg)">Image (.jpg)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-slate-500 mb-1">Lead Time (Days)</label>
+                  <input
+                    type="number"
+                    value={inviteLeadTime}
+                    onChange={(e) => setInviteLeadTime(Number(e.target.value))}
+                    className="w-full px-2.5 py-1.5 font-mono border border-slate-300 rounded-md"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowInviteModal(false)}
+                  className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-md cursor-pointer"
+                >
+                  Close
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowInviteModal(false);
+                    onNotify(`Dispatched specification addendum to all ${vendors.length} suppliers.`, 'success');
+                  }}
+                  className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md cursor-pointer"
+                >
+                  Dispatch Addendum
+                </button>
+                <button
+                  type="submit"
+                  disabled={!inviteName.trim()}
+                  className="px-4 py-1.5 text-xs font-medium text-white bg-[#6161F5] hover:bg-[#4F4FE0] disabled:opacity-40 rounded-md cursor-pointer"
+                >
+                  Invite & Initialise Matrix
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

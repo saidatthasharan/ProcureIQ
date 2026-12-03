@@ -13,12 +13,15 @@ import {
   QuestionnaireQuestion,
   VendorQuestionnaireResponse,
   ConversionRule,
+  GovernanceSettings,
+  ScenarioConfig,
 } from '../types/procurement';
 import {
   calculateVendorQualification,
   getEffectiveCellPriceInr,
   formatInr,
   formatLakhs,
+  DEFAULT_GOVERNANCE_SETTINGS,
 } from '../services/procurementEngine';
 import { TrustBadge } from './GovernanceUI';
 
@@ -29,6 +32,8 @@ interface BidComparisonViewProps {
   questions: QuestionnaireQuestion[];
   responses: VendorQuestionnaireResponse[];
   conversionRules: ConversionRule[];
+  scenarioConfig?: ScenarioConfig;
+  governanceSettings?: GovernanceSettings;
   initialFilterHint?: string;
   onOpenCellEvidence: (itemId: string, vendorId: string) => void;
   onExtractAllVendors: () => void;
@@ -43,6 +48,8 @@ export const BidComparisonView: React.FC<BidComparisonViewProps> = ({
   questions,
   responses,
   conversionRules,
+  scenarioConfig,
+  governanceSettings = DEFAULT_GOVERNANCE_SETTINGS,
   initialFilterHint,
   onOpenCellEvidence,
   onExtractAllVendors,
@@ -57,7 +64,9 @@ export const BidComparisonView: React.FC<BidComparisonViewProps> = ({
   >(initialFilterHint === 'missing' ? 'missing' : 'all');
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
-  const [enforceQualityGate, setEnforceQualityGate] = useState(true);
+  const [enforceQualityGate, setEnforceQualityGate] = useState(
+    scenarioConfig?.enforceMandatoryQualityGate ?? true
+  );
   const [sortBy, setSortBy] = useState<'id' | 'qty' | 'lowestPrice' | 'spend'>('id');
   const [sortAsc, setSortAsc] = useState(true);
 
@@ -80,9 +89,29 @@ export const BidComparisonView: React.FC<BidComparisonViewProps> = ({
   // Build enriched rows
   const enrichedRows = lineItems.map((item) => {
     const itemCells = vendors.map((v) => {
-      const cell = quoteCells.find((c) => c.itemId === item.id && c.vendorId === v.id)!;
+      const cell =
+        quoteCells.find((c) => c.itemId === item.id && c.vendorId === v.id) ?? {
+          itemId: item.id,
+          vendorId: v.id,
+          quoted: false,
+          rawQuotedPrice: null,
+          rawCurrency: 'INR' as const,
+          rawUom: item.standardUom,
+          conversionFactorToStandard: 1,
+          discountAppliedPct: 0,
+          freightAdjustmentPct: 0,
+          gstNormalisationAdjustmentPct: 0,
+          normalisedUnitPriceInr: null,
+          provisionalUnitPriceInr: null,
+          confidencePct: 0,
+          sourceReference: 'Not Quoted',
+          sourceSnippet: 'No quote cell found',
+          validationStatus: 'missing' as const,
+          buyerVerified: false,
+          isComparable: false,
+        };
       const qual = vendorQualMap.get(v.id)!;
-      const eff = getEffectiveCellPriceInr(cell, v);
+      const eff = getEffectiveCellPriceInr(cell, v, scenarioConfig, governanceSettings);
       const isQualityEligible = !enforceQualityGate || qual.passedAllMandatory;
       const isEligibleForAward =
         eff.priceInr !== null && eff.isComparable && isQualityEligible;
@@ -107,8 +136,8 @@ export const BidComparisonView: React.FC<BidComparisonViewProps> = ({
     const hasMissing = itemCells.some((c) => !c.cell.quoted);
     const hasBlockedOrException = itemCells.some(
       (c) =>
-        (c.cell.quoted && !c.cell.isComparable && !c.cell.buyerVerified) ||
-        (c.cell.validationStatus === 'low_confidence' && !c.cell.buyerVerified)
+        (c.cell.quoted && !c.isComparable && !c.cell.buyerVerified) ||
+        (c.cell.confidencePct < governanceSettings.ocrThresholdPct && !c.cell.buyerVerified)
     );
 
     return {
@@ -474,13 +503,13 @@ export const BidComparisonView: React.FC<BidComparisonViewProps> = ({
                                 <span className="text-[11px] font-sans text-slate-300">
                                   —
                                 </span>
-                              ) : !c.cell.isComparable && !c.cell.buyerVerified ? (
+                              ) : !c.isComparable && !c.cell.buyerVerified ? (
                                 <div>
                                   <span className="text-[11px] font-sans text-rose-600 font-medium">
                                     Blocked
                                   </span>
                                   <div className="text-[10px] text-slate-400">
-                                    ₹{c.cell.provisionalUnitPriceInr?.toFixed(2)}*
+                                    ₹{(c.cell.provisionalUnitPriceInr ?? c.cell.normalisedUnitPriceInr ?? 0).toFixed(2)}*
                                   </div>
                                 </div>
                               ) : (
@@ -499,7 +528,8 @@ export const BidComparisonView: React.FC<BidComparisonViewProps> = ({
                                     {c.cell.discountAppliedPct > 0 && '-4.5% '}
                                     {c.cell.freightAdjustmentPct > 0 &&
                                       `+${c.cell.freightAdjustmentPct}% `}
-                                    {c.cell.validationStatus === 'low_confidence' &&
+                                    {(c.cell.validationStatus === 'low_confidence' ||
+                                      c.cell.confidencePct < governanceSettings.ocrThresholdPct) &&
                                       !c.cell.buyerVerified && (
                                         <span className="text-amber-600">Low OCR</span>
                                       )}

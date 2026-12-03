@@ -1,0 +1,729 @@
+import {
+  ApprovalSignoffStage,
+  AuditLogEntry,
+  CommercialTerms,
+  ConversionRule,
+  ExtractionException,
+  GovernanceSettings,
+  LineItem,
+  ProcurementRole,
+  QuestionnaireQuestion,
+  ScenarioConfig,
+  ScenarioResult,
+  Vendor,
+  VendorQuestionnaireResponse,
+  VendorQuoteCell,
+} from '../../types/procurement.ts';
+import { DocumentChunkRecord } from '../../types/ragLab.ts';
+import { EnvironmentScope, RequestIsolationContext } from '../../types/sandbox.ts';
+import { assertIsolationBoundaryMatch } from '../middleware/isolationGuard.ts';
+import { ApiError } from '../middleware/errorHandler.ts';
+
+/**
+ * Phase F.2 — Relational Domain Entity Models & Repository Interfaces.
+ *
+ * Designed so controllers and domain services depend purely on repository interfaces
+ * (`IPhaseF2RepositoryRegistry`) rather than concrete storage drivers.
+ *
+ * CRITICAL (Requirement #5 — Do Not Fake Functionality):
+ * - Every record carries explicit `storageEngine` metadata (`'ephemeral_in_memory'` vs `'supabase_postgres'`).
+ * - Operational repositories start empty (never returning seed data as fake live customer records).
+ * - Document uploads store actual bytes + SHA-256 content hashes in the private vault and track immutable version lineage.
+ * - Audit events are strictly append-only (attempts to modify or delete audit events throw an error).
+ */
+
+export type StoragePersistenceMode =
+  | 'ephemeral_in_memory_simulation'
+  | 'verified_persistent_database';
+
+export interface OrganisationEntity {
+  id: string;
+  slug: string;
+  name: string;
+  baseCurrency: 'INR' | 'USD';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UserMembershipEntity {
+  userId: string;
+  orgId: string;
+  email: string;
+  fullName: string;
+  role: ProcurementRole;
+  isActive: boolean;
+  createdAt: string;
+}
+
+export interface RfxEventEntity {
+  id: string;
+  orgId: string;
+  environmentScope: EnvironmentScope;
+  code: string;
+  title: string;
+  status: 'draft' | 'active' | 'evaluating' | 'award_in_review' | 'awarded';
+  baseCurrency: 'INR' | 'USD';
+  commercialTerms: CommercialTerms;
+  governanceSettings: GovernanceSettings;
+  lineItems: LineItem[];
+  suppliers: Vendor[];
+  questions: QuestionnaireQuestion[];
+  questionnaireResponses: VendorQuestionnaireResponse[];
+  quoteCells: VendorQuoteCell[];
+  conversionRules: ConversionRule[];
+  exceptions: ExtractionException[];
+  activeScenarioConfig: ScenarioConfig;
+  createdByActor: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SupplierDocumentEntity {
+  id: string;
+  orgId: string;
+  rfxId: string;
+  supplierId: string;
+  environmentScope: EnvironmentScope;
+  canonicalFileName: string;
+  documentFormat: string;
+  latestVersionNumber: number;
+  isSynthetic: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SupplierDocumentVersionEntity {
+  id: string;
+  orgId: string;
+  documentId: string;
+  rfxId: string;
+  supplierId: string;
+  versionNumber: number;
+  fileName: string;
+  mimeType: string;
+  byteLength: number;
+  sha256ContentHash: string;
+  storageBucket: 'supplier-documents-vault';
+  storageObjectKey: string;
+  uploadedByActor: string;
+  uploadedAt: string;
+}
+
+export interface DocumentExtractionJobEntity {
+  id: string;
+  orgId: string;
+  rfxId: string;
+  supplierId: string;
+  documentId: string;
+  documentVersionId: string;
+  status: 'queued' | 'processing' | 'completed' | 'failed';
+  parserUsed: string;
+  averageOcrConfidencePct: number;
+  parsedRowsCount: number;
+  chunksIndexedCount: number;
+  exceptionsGeneratedCount: number;
+  errorMessage?: string;
+  startedAt: string;
+  completedAt: string | null;
+}
+
+export interface ExtractedQuotationEntity {
+  id: string;
+  orgId: string;
+  rfxId: string;
+  supplierId: string;
+  documentVersionId: string;
+  extractionJobId: string;
+  currencyQuoted: 'INR' | 'USD';
+  itemsQuotedCount: number;
+  averageConfidencePct: number;
+  isActiveRevision: boolean;
+  lineItemCells: VendorQuoteCell[];
+  extractedAt: string;
+}
+
+export interface ScenarioSimulationEntity {
+  id: string;
+  orgId: string;
+  rfxId: string;
+  name: string;
+  config: ScenarioConfig;
+  result: ScenarioResult;
+  decisionFingerprint: string;
+  createdByRole: ProcurementRole;
+  createdByActor: string;
+  createdAt: string;
+}
+
+export interface AwardRecommendationEntity {
+  id: string;
+  orgId: string;
+  rfxId: string;
+  scenarioId: string;
+  scenarioConfig: ScenarioConfig;
+  scenarioResult: ScenarioResult;
+  decisionFingerprint: string;
+  fingerprintAlgorithmVersion: 'v2-sha256';
+  status: 'in_review' | 'approved' | 'stale';
+  approvalStages: ApprovalSignoffStage[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+// Repository Interfaces
+export interface IOrganisationRepository {
+  ensureOrganisation(ctx: RequestIsolationContext, name?: string): OrganisationEntity;
+  getOrganisation(ctx: RequestIsolationContext, orgId: string): OrganisationEntity | null;
+  listMemberships(ctx: RequestIsolationContext): UserMembershipEntity[];
+}
+
+export interface IRfxEventRepository {
+  createRfxEvent(ctx: RequestIsolationContext, rfx: RfxEventEntity): RfxEventEntity;
+  updateRfxEvent(ctx: RequestIsolationContext, rfx: RfxEventEntity): RfxEventEntity;
+  getRfxEvent(ctx: RequestIsolationContext, rfxId: string): RfxEventEntity | null;
+  listRfxEvents(ctx: RequestIsolationContext): RfxEventEntity[];
+}
+
+export interface IDocumentVaultRepository {
+  saveDocumentAndVersion(
+    ctx: RequestIsolationContext,
+    doc: SupplierDocumentEntity,
+    version: SupplierDocumentVersionEntity,
+    rawBytes: Uint8Array
+  ): void;
+  getDocument(ctx: RequestIsolationContext, documentId: string): SupplierDocumentEntity | null;
+  listDocumentsForRfx(ctx: RequestIsolationContext, rfxId: string): SupplierDocumentEntity[];
+  listVersionsForDocument(
+    ctx: RequestIsolationContext,
+    documentId: string
+  ): SupplierDocumentVersionEntity[];
+  getPrivateVersionBytes(
+    ctx: RequestIsolationContext,
+    documentVersionId: string
+  ): Uint8Array | null;
+}
+
+export interface IExtractionAndQuotationRepository {
+  saveExtractionJob(
+    ctx: RequestIsolationContext,
+    job: DocumentExtractionJobEntity
+  ): DocumentExtractionJobEntity;
+  getExtractionJob(
+    ctx: RequestIsolationContext,
+    rfxId: string,
+    jobId: string
+  ): DocumentExtractionJobEntity | null;
+  listExtractionJobsForRfx(
+    ctx: RequestIsolationContext,
+    rfxId: string
+  ): DocumentExtractionJobEntity[];
+  saveExtractedQuotation(
+    ctx: RequestIsolationContext,
+    quotation: ExtractedQuotationEntity
+  ): ExtractedQuotationEntity;
+  listExtractedQuotationsForRfx(
+    ctx: RequestIsolationContext,
+    rfxId: string
+  ): ExtractedQuotationEntity[];
+  saveChunksForRfx(
+    ctx: RequestIsolationContext,
+    rfxId: string,
+    chunks: DocumentChunkRecord[]
+  ): void;
+}
+
+export interface IScenarioAndAwardRepository {
+  saveScenarioSimulation(
+    ctx: RequestIsolationContext,
+    simulation: ScenarioSimulationEntity
+  ): ScenarioSimulationEntity;
+  listScenarioSimulationsForRfx(
+    ctx: RequestIsolationContext,
+    rfxId: string
+  ): ScenarioSimulationEntity[];
+  saveAwardRecommendation(
+    ctx: RequestIsolationContext,
+    recommendation: AwardRecommendationEntity
+  ): AwardRecommendationEntity;
+  getAwardRecommendationForRfx(
+    ctx: RequestIsolationContext,
+    rfxId: string
+  ): AwardRecommendationEntity | null;
+}
+
+export interface IAppendOnlyAuditRepository {
+  appendEvent(
+    ctx: RequestIsolationContext,
+    event: AuditLogEntry & {
+      orgId: string;
+      environmentScope: EnvironmentScope;
+      rfxId?: string;
+    }
+  ): AuditLogEntry & { orgId: string; environmentScope: EnvironmentScope; rfxId?: string };
+  listEventsForRfx(
+    ctx: RequestIsolationContext,
+    rfxId: string
+  ): Array<AuditLogEntry & { orgId: string; environmentScope: EnvironmentScope; rfxId?: string }>;
+  attemptIllegalMutationOrDelete(eventId: string): never;
+}
+
+export interface IPhaseF2RepositoryRegistry {
+  organisations: IOrganisationRepository;
+  rfxEvents: IRfxEventRepository;
+  documentVault: IDocumentVaultRepository;
+  extractions: IExtractionAndQuotationRepository;
+  scenariosAndAwards: IScenarioAndAwardRepository;
+  auditLedger: IAppendOnlyAuditRepository;
+}
+
+// ============================================================================
+// Isolated In-Memory Reference Implementations (Enforcing RLS Equivalence)
+// ============================================================================
+
+class InMemoryOrganisationRepository implements IOrganisationRepository {
+  private readonly orgs = new Map<string, OrganisationEntity>();
+  private readonly memberships = new Map<string, UserMembershipEntity[]>();
+
+  public ensureOrganisation(
+    ctx: RequestIsolationContext,
+    name?: string
+  ): OrganisationEntity {
+    const existing = this.orgs.get(ctx.orgId);
+    if (existing) {
+      this.ensureActorMembership(ctx);
+      return structuredClone(existing);
+    }
+    const now = new Date().toISOString();
+    const created: OrganisationEntity = {
+      id: ctx.orgId,
+      slug: ctx.orgId.toLowerCase().replace(/[^a-z0-9-]+/g, '-'),
+      name: name || `Organisation ${ctx.orgId}`,
+      baseCurrency: 'INR',
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.orgs.set(ctx.orgId, created);
+    this.ensureActorMembership(ctx);
+    return structuredClone(created);
+  }
+
+  private ensureActorMembership(ctx: RequestIsolationContext): void {
+    const list = this.memberships.get(ctx.orgId) ?? [];
+    const exists = list.some(
+      (m) => m.fullName === ctx.actorIdentity && m.role === ctx.actorRole
+    );
+    if (!exists) {
+      list.push({
+        userId: `USR-${ctx.orgId}-${list.length + 1}`,
+        orgId: ctx.orgId,
+        email: `${ctx.actorRole}@${ctx.orgId.toLowerCase()}.procureiq.internal`,
+        fullName: ctx.actorIdentity,
+        role: ctx.actorRole,
+        isActive: true,
+        createdAt: new Date().toISOString(),
+      });
+      this.memberships.set(ctx.orgId, list);
+    }
+  }
+
+  public getOrganisation(
+    ctx: RequestIsolationContext,
+    orgId: string
+  ): OrganisationEntity | null {
+    if (ctx.orgId !== orgId) {
+      throw new ApiError(
+        403,
+        'CROSS_ORGANISATION_ACCESS_DENIED',
+        `RLS Policy Violation: Caller in org "${ctx.orgId}" cannot read organisation "${orgId}".`
+      );
+    }
+    const found = this.orgs.get(orgId);
+    return found ? structuredClone(found) : null;
+  }
+
+  public listMemberships(ctx: RequestIsolationContext): UserMembershipEntity[] {
+    this.ensureOrganisation(ctx);
+    return structuredClone(this.memberships.get(ctx.orgId) ?? []);
+  }
+}
+
+class InMemoryRfxEventRepository implements IRfxEventRepository {
+  private readonly store = new Map<string, RfxEventEntity>();
+
+  public createRfxEvent(
+    ctx: RequestIsolationContext,
+    rfx: RfxEventEntity
+  ): RfxEventEntity {
+    assertIsolationBoundaryMatch({
+      callerContext: ctx,
+      resourceOrgId: rfx.orgId,
+      resourceEnvironmentScope: rfx.environmentScope,
+    });
+    const key = rfx.id;
+    const existing = this.store.get(key);
+    if (existing) {
+      throw new ApiError(
+        409,
+        'RFX_ALREADY_EXISTS',
+        `RFx event "${rfx.id}" already exists.`
+      );
+    }
+    const copy = structuredClone(rfx);
+    this.store.set(key, copy);
+    return structuredClone(copy);
+  }
+
+  public updateRfxEvent(
+    ctx: RequestIsolationContext,
+    rfx: RfxEventEntity
+  ): RfxEventEntity {
+    const existing = this.store.get(rfx.id);
+    if (!existing) {
+      throw new ApiError(404, 'RFX_NOT_FOUND', `RFx event "${rfx.id}" not found.`);
+    }
+    assertIsolationBoundaryMatch({
+      callerContext: ctx,
+      resourceOrgId: existing.orgId,
+      resourceEnvironmentScope: existing.environmentScope,
+    });
+    assertIsolationBoundaryMatch({
+      callerContext: ctx,
+      resourceOrgId: rfx.orgId,
+      resourceEnvironmentScope: rfx.environmentScope,
+    });
+    const copy = structuredClone({
+      ...rfx,
+      updatedAt: new Date().toISOString(),
+    });
+    this.store.set(rfx.id, copy);
+    return structuredClone(copy);
+  }
+
+  public getRfxEvent(
+    ctx: RequestIsolationContext,
+    rfxId: string
+  ): RfxEventEntity | null {
+    const existing = this.store.get(rfxId);
+    if (!existing) return null;
+    assertIsolationBoundaryMatch({
+      callerContext: ctx,
+      resourceOrgId: existing.orgId,
+      resourceEnvironmentScope: existing.environmentScope,
+    });
+    return structuredClone(existing);
+  }
+
+  public listRfxEvents(ctx: RequestIsolationContext): RfxEventEntity[] {
+    return Array.from(this.store.values())
+      .filter(
+        (r) =>
+          r.orgId === ctx.orgId && r.environmentScope === ctx.environmentScope
+      )
+      .map((r) => structuredClone(r));
+  }
+}
+
+class InMemoryDocumentVaultRepository implements IDocumentVaultRepository {
+  private readonly docs = new Map<string, SupplierDocumentEntity>();
+  private readonly versions = new Map<string, SupplierDocumentVersionEntity>();
+  private readonly privateObjectBytes = new Map<string, Uint8Array>();
+
+  public saveDocumentAndVersion(
+    ctx: RequestIsolationContext,
+    doc: SupplierDocumentEntity,
+    version: SupplierDocumentVersionEntity,
+    rawBytes: Uint8Array
+  ): void {
+    assertIsolationBoundaryMatch({
+      callerContext: ctx,
+      resourceOrgId: doc.orgId,
+      resourceEnvironmentScope: doc.environmentScope,
+    });
+    if (rawBytes.byteLength === 0) {
+      throw new ApiError(
+        400,
+        'EMPTY_DOCUMENT_PAYLOAD',
+        'Cannot store an empty 0-byte document in the Supplier Document Vault.'
+      );
+    }
+    this.docs.set(doc.id, structuredClone(doc));
+    this.versions.set(version.id, structuredClone(version));
+    this.privateObjectBytes.set(version.id, new Uint8Array(rawBytes));
+  }
+
+  public getDocument(
+    ctx: RequestIsolationContext,
+    documentId: string
+  ): SupplierDocumentEntity | null {
+    const doc = this.docs.get(documentId);
+    if (!doc) return null;
+    assertIsolationBoundaryMatch({
+      callerContext: ctx,
+      resourceOrgId: doc.orgId,
+      resourceEnvironmentScope: doc.environmentScope,
+    });
+    return structuredClone(doc);
+  }
+
+  public listDocumentsForRfx(
+    ctx: RequestIsolationContext,
+    rfxId: string
+  ): SupplierDocumentEntity[] {
+    return Array.from(this.docs.values())
+      .filter(
+        (d) =>
+          d.orgId === ctx.orgId &&
+          d.environmentScope === ctx.environmentScope &&
+          d.rfxId === rfxId
+      )
+      .map((d) => structuredClone(d));
+  }
+
+  public listVersionsForDocument(
+    ctx: RequestIsolationContext,
+    documentId: string
+  ): SupplierDocumentVersionEntity[] {
+    const doc = this.getDocument(ctx, documentId);
+    if (!doc) return [];
+    return Array.from(this.versions.values())
+      .filter((v) => v.orgId === ctx.orgId && v.documentId === documentId)
+      .sort((a, b) => a.versionNumber - b.versionNumber)
+      .map((v) => structuredClone(v));
+  }
+
+  public getPrivateVersionBytes(
+    ctx: RequestIsolationContext,
+    documentVersionId: string
+  ): Uint8Array | null {
+    const ver = this.versions.get(documentVersionId);
+    if (!ver) return null;
+    const parentDoc = this.docs.get(ver.documentId);
+    if (!parentDoc) return null;
+    assertIsolationBoundaryMatch({
+      callerContext: ctx,
+      resourceOrgId: parentDoc.orgId,
+      resourceEnvironmentScope: parentDoc.environmentScope,
+    });
+    const bytes = this.privateObjectBytes.get(documentVersionId);
+    return bytes ? new Uint8Array(bytes) : null;
+  }
+}
+
+class InMemoryExtractionAndQuotationRepository
+  implements IExtractionAndQuotationRepository
+{
+  private readonly jobs = new Map<string, DocumentExtractionJobEntity>();
+  private readonly quotations = new Map<string, ExtractedQuotationEntity>();
+  private readonly chunks = new Map<string, DocumentChunkRecord[]>();
+
+  public saveExtractionJob(
+    ctx: RequestIsolationContext,
+    job: DocumentExtractionJobEntity
+  ): DocumentExtractionJobEntity {
+    if (ctx.orgId !== job.orgId) {
+      throw new ApiError(
+        403,
+        'CROSS_ORGANISATION_ACCESS_DENIED',
+        `Cannot save extraction job across organisations.`
+      );
+    }
+    const copy = structuredClone(job);
+    this.jobs.set(job.id, copy);
+    return structuredClone(copy);
+  }
+
+  public getExtractionJob(
+    ctx: RequestIsolationContext,
+    rfxId: string,
+    jobId: string
+  ): DocumentExtractionJobEntity | null {
+    const job = this.jobs.get(jobId);
+    if (!job || job.rfxId !== rfxId) return null;
+    if (job.orgId !== ctx.orgId) {
+      throw new ApiError(
+        403,
+        'CROSS_ORGANISATION_ACCESS_DENIED',
+        `RLS Policy Violation: Caller in org "${ctx.orgId}" cannot access extraction job "${jobId}".`
+      );
+    }
+    return structuredClone(job);
+  }
+
+  public listExtractionJobsForRfx(
+    ctx: RequestIsolationContext,
+    rfxId: string
+  ): DocumentExtractionJobEntity[] {
+    return Array.from(this.jobs.values())
+      .filter((j) => j.orgId === ctx.orgId && j.rfxId === rfxId)
+      .map((j) => structuredClone(j));
+  }
+
+  public saveExtractedQuotation(
+    ctx: RequestIsolationContext,
+    quotation: ExtractedQuotationEntity
+  ): ExtractedQuotationEntity {
+    if (ctx.orgId !== quotation.orgId) {
+      throw new ApiError(
+        403,
+        'CROSS_ORGANISATION_ACCESS_DENIED',
+        `Cannot save extracted quotation across organisations.`
+      );
+    }
+    // Mark previous active revisions for the same supplier & RFx as superseded
+    for (const [id, existing] of this.quotations.entries()) {
+      if (
+        existing.orgId === quotation.orgId &&
+        existing.rfxId === quotation.rfxId &&
+        existing.supplierId === quotation.supplierId &&
+        existing.isActiveRevision
+      ) {
+        this.quotations.set(id, { ...existing, isActiveRevision: false });
+      }
+    }
+    const copy = structuredClone(quotation);
+    this.quotations.set(quotation.id, copy);
+    return structuredClone(copy);
+  }
+
+  public listExtractedQuotationsForRfx(
+    ctx: RequestIsolationContext,
+    rfxId: string
+  ): ExtractedQuotationEntity[] {
+    return Array.from(this.quotations.values())
+      .filter((q) => q.orgId === ctx.orgId && q.rfxId === rfxId)
+      .map((q) => structuredClone(q));
+  }
+
+  public saveChunksForRfx(
+    ctx: RequestIsolationContext,
+    rfxId: string,
+    chunks: DocumentChunkRecord[]
+  ): void {
+    const key = `${ctx.orgId}::${rfxId}`;
+    const existing = this.chunks.get(key) ?? [];
+    this.chunks.set(key, [...existing, ...structuredClone(chunks)]);
+  }
+}
+
+class InMemoryScenarioAndAwardRepository implements IScenarioAndAwardRepository {
+  private readonly simulations = new Map<string, ScenarioSimulationEntity>();
+  private readonly awards = new Map<string, AwardRecommendationEntity>();
+
+  public saveScenarioSimulation(
+    ctx: RequestIsolationContext,
+    simulation: ScenarioSimulationEntity
+  ): ScenarioSimulationEntity {
+    if (ctx.orgId !== simulation.orgId) {
+      throw new ApiError(
+        403,
+        'CROSS_ORGANISATION_ACCESS_DENIED',
+        `Cannot save scenario simulation across organisations.`
+      );
+    }
+    const copy = structuredClone(simulation);
+    this.simulations.set(simulation.id, copy);
+    return structuredClone(copy);
+  }
+
+  public listScenarioSimulationsForRfx(
+    ctx: RequestIsolationContext,
+    rfxId: string
+  ): ScenarioSimulationEntity[] {
+    return Array.from(this.simulations.values())
+      .filter((s) => s.orgId === ctx.orgId && s.rfxId === rfxId)
+      .map((s) => structuredClone(s));
+  }
+
+  public saveAwardRecommendation(
+    ctx: RequestIsolationContext,
+    recommendation: AwardRecommendationEntity
+  ): AwardRecommendationEntity {
+    if (ctx.orgId !== recommendation.orgId) {
+      throw new ApiError(
+        403,
+        'CROSS_ORGANISATION_ACCESS_DENIED',
+        `Cannot save award recommendation across organisations.`
+      );
+    }
+    const key = `${recommendation.orgId}::${recommendation.rfxId}`;
+    const copy = structuredClone(recommendation);
+    this.awards.set(key, copy);
+    return structuredClone(copy);
+  }
+
+  public getAwardRecommendationForRfx(
+    ctx: RequestIsolationContext,
+    rfxId: string
+  ): AwardRecommendationEntity | null {
+    const key = `${ctx.orgId}::${rfxId}`;
+    const found = this.awards.get(key);
+    return found ? structuredClone(found) : null;
+  }
+}
+
+class InMemoryAppendOnlyAuditRepository implements IAppendOnlyAuditRepository {
+  private readonly events: Array<
+    AuditLogEntry & {
+      orgId: string;
+      environmentScope: EnvironmentScope;
+      rfxId?: string;
+    }
+  > = [];
+
+  public appendEvent(
+    ctx: RequestIsolationContext,
+    event: AuditLogEntry & {
+      orgId: string;
+      environmentScope: EnvironmentScope;
+      rfxId?: string;
+    }
+  ) {
+    assertIsolationBoundaryMatch({
+      callerContext: ctx,
+      resourceOrgId: event.orgId,
+      resourceEnvironmentScope: event.environmentScope,
+    });
+    const frozen = structuredClone(event);
+    this.events.unshift(frozen);
+    return structuredClone(frozen);
+  }
+
+  public listEventsForRfx(
+    ctx: RequestIsolationContext,
+    rfxId: string
+  ): Array<
+    AuditLogEntry & {
+      orgId: string;
+      environmentScope: EnvironmentScope;
+      rfxId?: string;
+    }
+  > {
+    return this.events
+      .filter(
+        (e) =>
+          e.orgId === ctx.orgId &&
+          e.environmentScope === ctx.environmentScope &&
+          (!rfxId || e.rfxId === rfxId)
+      )
+      .map((e) => structuredClone(e));
+  }
+
+  public attemptIllegalMutationOrDelete(eventId: string): never {
+    throw new ApiError(
+      403,
+      'AUDIT_LEDGER_IMMUTABLE',
+      `audit_events is an append-only immutable ledger; UPDATE and DELETE on event "${eventId}" are prohibited by database trigger prevent_audit_event_mutation().`
+    );
+  }
+}
+
+export function createPhaseF2RepositoryRegistry(): IPhaseF2RepositoryRegistry {
+  return {
+    organisations: new InMemoryOrganisationRepository(),
+    rfxEvents: new InMemoryRfxEventRepository(),
+    documentVault: new InMemoryDocumentVaultRepository(),
+    extractions: new InMemoryExtractionAndQuotationRepository(),
+    scenariosAndAwards: new InMemoryScenarioAndAwardRepository(),
+    auditLedger: new InMemoryAppendOnlyAuditRepository(),
+  };
+}

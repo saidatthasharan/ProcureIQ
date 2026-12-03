@@ -21,7 +21,7 @@ export class SystemRepository implements ISystemRepository {
   public getSystemMetadata(): SystemMetadataRecord {
     return {
       serviceName: 'procureiq-api',
-      architecturePhase: 'Phase F.1 — Backend Foundation',
+      architecturePhase: 'Phase F.1 & F.2 — Backend Foundation & Persistence Architecture',
       guidingPrinciple: 'AI understands. Application code calculates. The buyer decides.',
     };
   }

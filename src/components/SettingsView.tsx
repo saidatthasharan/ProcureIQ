@@ -4,8 +4,13 @@ import {
   Cpu,
   RotateCcw,
   Play,
+  UserCheck,
 } from 'lucide-react';
-import { ScenarioConfig } from '../types/procurement';
+import {
+  ScenarioConfig,
+  GovernanceSettings,
+  ProcurementRole,
+} from '../types/procurement';
 import { TrustBadge } from './GovernanceUI';
 
 interface BackendHealthSummary {
@@ -27,7 +32,13 @@ interface BackendHealthSummary {
 
 interface SettingsViewProps {
   scenarioConfig: ScenarioConfig;
+  governanceSettings: GovernanceSettings;
+  activeRole: ProcurementRole;
+  auditLogCount: number;
   onChangeScenarioConfig: (updated: ScenarioConfig) => void;
+  onUpdateGovernanceSettings: (updated: GovernanceSettings) => void;
+  onChangeActiveRole: (role: ProcurementRole) => void;
+  onOpenAuditLogModal: () => void;
   onResetToUnextractedDemoState: () => void;
   onFastForwardExtractedDemoState: () => void;
   onNotify: (msg: string, type?: 'success' | 'info' | 'warning') => void;
@@ -35,16 +46,21 @@ interface SettingsViewProps {
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   scenarioConfig,
+  governanceSettings,
+  activeRole,
+  auditLogCount,
   onChangeScenarioConfig,
+  onUpdateGovernanceSettings,
+  onChangeActiveRole,
+  onOpenAuditLogModal,
   onResetToUnextractedDemoState,
   onFastForwardExtractedDemoState,
   onNotify,
 }) => {
-  const [ocrThreshold, setOcrThreshold] = useState(85);
-  const [gstBaselinePct, setGstBaselinePct] = useState(18);
-  const [blockHistoricalRates, setBlockHistoricalRates] = useState(true);
   const [backendHealth, setBackendHealth] = useState<BackendHealthSummary | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
+
+  const { ocrThresholdPct, gstBaselinePct, blockHistoricalRates } = governanceSettings;
 
   useEffect(() => {
     let active = true;
@@ -85,6 +101,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
+            onClick={onOpenAuditLogModal}
+            className="px-3 py-1.5 text-xs font-medium text-[#6161F5] bg-[#6161F5]/[0.08] border border-[#6161F5]/20 hover:bg-[#6161F5]/[0.14] rounded-md inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+          >
+            <span>Inspect In-Memory Audit Log ({auditLogCount})</span>
+          </button>
+          <button
             onClick={onResetToUnextractedDemoState}
             className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
           >
@@ -118,19 +140,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Minimum OCR & Layout Confidence Threshold
                 </span>
                 <span className="font-mono font-semibold text-[#6161F5]">
-                  {ocrThreshold}%
+                  {ocrThresholdPct}%
                 </span>
               </div>
               <input
                 type="range"
                 min={60}
                 max={98}
-                value={ocrThreshold}
-                onChange={(e) => setOcrThreshold(Number(e.target.value))}
+                value={ocrThresholdPct}
+                onChange={(e) =>
+                  onUpdateGovernanceSettings({
+                    ...governanceSettings,
+                    ocrThresholdPct: Number(e.target.value),
+                  })
+                }
                 className="w-full accent-[#6161F5]"
               />
               <p className="text-[11px] text-slate-500 mt-1">
-                Fields extracted below {ocrThreshold}% (such as Southern Box Mfg.&apos;s angled photo items 004, 015, 023 at 61.5%) are routed to the Exception Queue for manual verification.
+                Fields extracted below {ocrThresholdPct}% (such as Southern Box Mfg.&apos;s angled photo items 004, 015, 023 at 61.5%) are blocked from automatic award comparison until buyer-verified.
               </p>
             </div>
 
@@ -159,7 +186,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <input
                   type="number"
                   value={gstBaselinePct}
-                  onChange={(e) => setGstBaselinePct(Number(e.target.value))}
+                  onChange={(e) =>
+                    onUpdateGovernanceSettings({
+                      ...governanceSettings,
+                      gstBaselinePct: Number(e.target.value),
+                    })
+                  }
                   className="w-full px-3 py-1.5 font-mono border border-slate-300 rounded-md"
                 />
               </div>
@@ -169,7 +201,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <input
                 type="checkbox"
                 checked={blockHistoricalRates}
-                onChange={(e) => setBlockHistoricalRates(e.target.checked)}
+                onChange={(e) =>
+                  onUpdateGovernanceSettings({
+                    ...governanceSettings,
+                    blockHistoricalRates: e.target.checked,
+                  })
+                }
                 className="mt-0.5 rounded border-slate-300 accent-[#6161F5]"
               />
               <div>
@@ -182,17 +219,44 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             </label>
 
+            {/* Development / Testing Role Simulation Control */}
+            <div className="pt-3 border-t border-slate-200/80 space-y-2">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1.5 font-semibold text-[#18181B]">
+                  <UserCheck className="w-3.5 h-3.5 text-[#6161F5]" />
+                  <span>Development / Testing Role Simulation</span>
+                </div>
+                <span className="px-2 py-0.5 text-[10px] font-medium bg-amber-50 text-amber-800 border border-amber-200 rounded">
+                  Simulation Only (Not Production Auth)
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-500">
+                Select an active role context to test sequential 3-stage award sign-off and server-side role validation (`/api/approvals/signoff`).
+              </p>
+              <select
+                aria-label="Development Role Simulation Selector"
+                value={activeRole}
+                onChange={(e) => onChangeActiveRole(e.target.value as ProcurementRole)}
+                className="w-full px-3 py-1.5 text-xs font-medium bg-[#FAFAFC] border border-slate-300 rounded-md text-[#18181B]"
+              >
+                <option value="category_buyer">Stage 1 Role: Category Buyer (Vikramaditya Rao)</option>
+                <option value="procurement_head">Stage 2 Role: Procurement Head (Ananya Deshmukh, VP)</option>
+                <option value="finance_controller">Stage 3 Role: Finance Controller (Rajesh Kulkarni)</option>
+                <option value="auditor">Read-Only Role: Internal Governance Auditor</option>
+              </select>
+            </div>
+
             <div className="pt-2">
               <button
                 onClick={() =>
                   onNotify(
-                    `Governance thresholds saved (Min Confidence: ${ocrThreshold}%, FX: ₹${scenarioConfig.usdToInrRate.toFixed(2)}).`,
+                    `Governance thresholds active in calculation engine (Min Confidence: ${ocrThresholdPct}%, GST Baseline: ${gstBaselinePct}%, Block Historical: ${blockHistoricalRates ? 'Yes' : 'No'}, FX: ₹${scenarioConfig.usdToInrRate.toFixed(2)}).`,
                     'success'
                   )
                 }
                 className="px-4 py-2 text-xs font-medium text-white bg-[#18181B] hover:bg-[#32323A] rounded-md cursor-pointer"
               >
-                Save Governance Settings
+                Confirm Governance Settings
               </button>
             </div>
           </div>

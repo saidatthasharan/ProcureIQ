@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   LayoutDashboard,
   FileSpreadsheet,
@@ -27,6 +27,11 @@ import {
   X,
   Menu,
   Play,
+  History,
+  FlaskConical,
+  Cpu,
+  Moon,
+  Sun,
 } from 'lucide-react';
 import {
   WorkspaceId,
@@ -38,7 +43,21 @@ import {
   QuestionnaireQuestion,
   VendorQuestionnaireResponse,
   ScenarioConfig,
+  CommercialTerms,
+  GovernanceSettings,
+  SavedScenarioSnapshot,
+  ProcurementRole,
+  ApprovalSignoffStage,
+  ApprovalStageId,
+  AuditLogEntry,
+  AuditActionCategory,
 } from './types/procurement';
+import {
+  EnvironmentScope,
+  ParametricSandboxGeneratorConfig,
+  SandboxAdversarialPayload,
+  SandboxScenarioDefinition,
+} from './types/sandbox';
 import {
   PROJECT_METADATA,
   INITIAL_LINE_ITEMS,
@@ -49,7 +68,23 @@ import {
   QUESTIONNAIRE_QUESTIONS,
   INITIAL_QUESTIONNAIRE_RESPONSES,
 } from './data/seedData';
-import { calculateVendorQualification } from './services/procurementEngine';
+import { CURATED_SANDBOX_SCENARIOS } from './data/sandboxScenarios';
+import {
+  calculateVendorQualification,
+  evaluateScenario,
+  DEFAULT_GOVERNANCE_SETTINGS,
+  INITIAL_APPROVAL_STAGES,
+  buildInitialQuoteCellsForNewLineItem,
+  buildInitialRecordsForInvitedVendor,
+  applyManualCellOverride,
+  restoreCellToOriginalFormula,
+  validateScenarioForAwardLock,
+  computeAwardDecisionFingerprint,
+  executeSequentialApprovalSignoff,
+  reconcileApprovalsWithFingerprint,
+  createAuditLogEntry,
+} from './services/procurementEngine';
+import { generateParametricSandboxScenario } from './services/sandboxEngine';
 import { SourceEvidenceDrawer } from './components/GovernanceUI';
 import { OverviewView } from './components/OverviewView';
 import { RfxWorkspaceView } from './components/RfxWorkspaceView';
@@ -60,6 +95,8 @@ import { AiAnalystView } from './components/AiAnalystView';
 import { ScenarioSimulatorView } from './components/ScenarioSimulatorView';
 import { AwardRecommendationView } from './components/AwardRecommendationView';
 import { ReportsExportsView } from './components/ReportsExportsView';
+import { ProcurementSandboxView } from './components/ProcurementSandboxView';
+import { AiIntelligenceLabView } from './components/AiIntelligenceLabView';
 import { SettingsView } from './components/SettingsView';
 
 const NAV_ITEMS: {
@@ -76,13 +113,27 @@ const NAV_ITEMS: {
   { id: 'scenario-simulator', label: 'Scenario Simulator', icon: Sliders },
   { id: 'award-recommendations', label: 'Award Recommendations', icon: Award },
   { id: 'reports-exports', label: 'Reports & Exports', icon: Download },
+  { id: 'procurement-sandbox', label: 'Procurement Sandbox', icon: FlaskConical },
+  { id: 'ai-intelligence-lab', label: 'AI Intelligence Lab', icon: Cpu },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
+
+const ROLE_ACTOR_IDENTITY: Record<ProcurementRole, string> = {
+  category_buyer: 'Vikramaditya Rao (Category Buyer)',
+  procurement_head: 'Ananya Deshmukh (VP Procurement)',
+  finance_controller: 'Rajesh Kulkarni (Finance Controller)',
+  auditor: 'Priya Nair (Internal Governance Auditor)',
+};
 
 export default function App() {
   const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceId>('overview');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [darkMode, setDarkMode] = useState(false);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
+  }, [darkMode]);
 
   // Core Application State
   const [lineItems, setLineItems] = useState<LineItem[]>(INITIAL_LINE_ITEMS);
@@ -93,11 +144,30 @@ export default function App() {
     useState<ConversionRule[]>(INITIAL_CONVERSION_RULES);
   const [questions, setQuestions] =
     useState<QuestionnaireQuestion[]>(QUESTIONNAIRE_QUESTIONS);
-  const [responses] = useState<VendorQuestionnaireResponse[]>(
+  const [responses, setResponses] = useState<VendorQuestionnaireResponse[]>(
     INITIAL_QUESTIONNAIRE_RESPONSES
   );
 
-  // Scenario & Award state
+  // Release 1 Centralised State: Commercial Terms, Governance Settings, Saved Scenario Snapshots
+  const [commercialTerms, setCommercialTerms] = useState<CommercialTerms>({
+    rfqTitle: PROJECT_METADATA.name,
+    deliveryDays: PROJECT_METADATA.deliveryRequirementDays,
+    paymentDays: PROJECT_METADATA.paymentTermsDays,
+    incoterms: 'DDP Pashamylaram Plant (Unloading Included)',
+    quoteValidityDays: 90,
+    warrantyAndDefectLiability:
+      '100% free replacement within 7 days for any batch exceeding 0.5% defect rate or failing Cobb60/Bursting test at Hyderabad incoming QA.',
+    scopeSummary:
+      'Annual rate contract for 30 corrugated packaging SKUs (5-ply heavy duty export cartons, 3-ply shipping boxes, die-cut partitions, protective rolls & E-flute mailers) delivered DDP to Pashamylaram Plant.',
+  });
+  const [governanceSettings, setGovernanceSettings] = useState<GovernanceSettings>(
+    DEFAULT_GOVERNANCE_SETTINGS
+  );
+  const [savedScenarioSnapshots, setSavedScenarioSnapshots] = useState<
+    SavedScenarioSnapshot[]
+  >([]);
+
+  // Scenario & Award Governance State
   const [scenarioConfig, setScenarioConfig] = useState<ScenarioConfig>({
     id: 'default-split',
     name: 'Cheapest Quality-Qualified Split',
@@ -111,7 +181,28 @@ export default function App() {
     standardFreightOverridePct: null,
     maxLeadTimeDaysFilter: 21,
   });
+  const [approvalStages, setApprovalStages] = useState<ApprovalSignoffStage[]>(
+    INITIAL_APPROVAL_STAGES
+  );
+  const [activeRole, setActiveRole] = useState<ProcurementRole>('category_buyer');
   const [awardApprovedByBuyer, setAwardApprovedByBuyer] = useState(false);
+
+  // Central Temporary In-Memory Audit Event Log
+  const [auditLog, setAuditLog] = useState<AuditLogEntry[]>([]);
+  const [showAuditModal, setShowAuditModal] = useState(false);
+
+  // Release 2 — Integrated Procurement Sandbox & Isolation Context State
+  const [sandboxScenarios, setSandboxScenarios] = useState<SandboxScenarioDefinition[]>(
+    CURATED_SANDBOX_SCENARIOS
+  );
+  const [activeSandboxScenarioId, setActiveSandboxScenarioId] =
+    useState<string>('SBX-HYD-001');
+  const [environmentScope, setEnvironmentScope] =
+    useState<EnvironmentScope>('sandbox');
+  const [simulatedOrgId, setSimulatedOrgId] = useState<string>('ORG-PROCUREIQ-DEMO');
+  const [adversarialPayloads, setAdversarialPayloads] = useState<
+    SandboxAdversarialPayload[]
+  >([]);
 
   // Navigation filter hints & Selected Vendor in Document Intelligence
   const [selectedDocVendorId, setSelectedDocVendorId] = useState<string>('V-APEX');
@@ -146,6 +237,121 @@ export default function App() {
     }, 4500);
   };
 
+  // Central audit event recording helper
+  const recordAuditEvent = (params: {
+    category: AuditActionCategory;
+    actionTitle: string;
+    targetEntity: string;
+    previousValue: string;
+    newValue: string;
+    reasonOrComment?: string;
+    isCompensatingEvent?: boolean;
+    roleOverride?: ProcurementRole;
+  }) => {
+    const role = params.roleOverride ?? activeRole;
+    const entry = createAuditLogEntry({
+      actorIdentity: ROLE_ACTOR_IDENTITY[role],
+      roleContext: role,
+      category: params.category,
+      actionTitle: params.actionTitle,
+      targetEntity: params.targetEntity,
+      previousValue: params.previousValue,
+      newValue: params.newValue,
+      reasonOrComment: params.reasonOrComment,
+      isCompensatingEvent: params.isCompensatingEvent,
+      storageType: 'temporary_in_memory',
+    });
+    setAuditLog((prev) => [entry, ...prev]);
+    return entry;
+  };
+
+  // Compute live scenario result and deterministic award decision fingerprint
+  const effectiveVendorsForAward = useMemo<Vendor[]>(
+    () =>
+      vendors.map((v) => ({
+        ...v,
+        processingStatus:
+          v.processingStatus === 'unextracted' ? 'extracted_NeedsReview' : v.processingStatus,
+      })),
+    [vendors]
+  );
+
+  const activeScenarioResult = useMemo(
+    () =>
+      evaluateScenario(
+        scenarioConfig,
+        lineItems,
+        effectiveVendorsForAward,
+        quoteCells,
+        questions,
+        responses,
+        exceptions,
+        governanceSettings
+      ),
+    [
+      scenarioConfig,
+      lineItems,
+      effectiveVendorsForAward,
+      quoteCells,
+      questions,
+      responses,
+      exceptions,
+      governanceSettings,
+    ]
+  );
+
+  const currentFingerprint = useMemo(
+    () =>
+      computeAwardDecisionFingerprint({
+        lineItems,
+        vendors: effectiveVendorsForAward,
+        quoteCells,
+        questions,
+        responses,
+        commercialTerms,
+        governanceSettings,
+        scenarioConfig,
+        scenarioResult: activeScenarioResult,
+      }),
+    [
+      lineItems,
+      effectiveVendorsForAward,
+      quoteCells,
+      questions,
+      responses,
+      commercialTerms,
+      governanceSettings,
+      scenarioConfig,
+      activeScenarioResult,
+    ]
+  );
+
+  // Automatically reconcile approvals when the deterministic fingerprint changes after approval
+  useEffect(() => {
+    const reconciled = reconcileApprovalsWithFingerprint(
+      approvalStages,
+      currentFingerprint,
+      'Underlying quotation prices, commercial terms, governance rules, or scenario parameters changed after approval.'
+    );
+    if (reconciled.invalidatedStageIds.length > 0) {
+      setApprovalStages(reconciled.stages);
+      setAwardApprovedByBuyer(false);
+      recordAuditEvent({
+        category: 'APPROVAL_INVALIDATION',
+        actionTitle: 'Post-Approval Snapshot Fingerprint Changed (Stale Approval)',
+        targetEntity: `ApprovalStages(${reconciled.invalidatedStageIds.join(', ')})`,
+        previousValue: 'status=approved',
+        newValue: `status=stale (currentFingerprint=${currentFingerprint})`,
+        reasonOrComment:
+          'Post-approval modification detected; existing approval signatures automatically marked stale.',
+      });
+      showToast(
+        `Post-approval data change detected. Marked ${reconciled.invalidatedStageIds.join(', ')} as STALE — re-approval required.`,
+        'warning'
+      );
+    }
+  }, [currentFingerprint]);
+
   // Navigate helper with contextual filter hints
   const handleNavigate = (workspace: WorkspaceId, hint?: string) => {
     setActiveWorkspace(workspace);
@@ -156,6 +362,206 @@ export default function App() {
     if (workspace === 'bid-comparison') {
       setBidComparisonFilterHint(hint);
     }
+  };
+
+  // Add new line item & initialise quoteCells for all active vendors
+  const handleAddLineItem = (newItem: LineItem) => {
+    const initializedCells = buildInitialQuoteCellsForNewLineItem(newItem, vendors);
+    setLineItems((prev) => [...prev, newItem]);
+    setQuoteCells((prev) => [...prev, ...initializedCells]);
+    recordAuditEvent({
+      category: 'RFX_SPEC_CHANGE',
+      actionTitle: 'Added RFQ Line Item & Initialised Vendor Quote Cells',
+      targetEntity: `LineItem:${newItem.id}`,
+      previousValue: `LineItemsCount=${lineItems.length}`,
+      newValue: `Added ${newItem.id} (${newItem.code}) + initialised ${initializedCells.length} vendor quote cells`,
+      reasonOrComment: `Created new RFQ line item "${newItem.description}" with quote records for all ${vendors.length} vendors.`,
+    });
+  };
+
+  // Update existing line item
+  const handleUpdateLineItem = (updated: LineItem) => {
+    const prevItem = lineItems.find((i) => i.id === updated.id);
+    setLineItems((prev) =>
+      prev.map((item) => (item.id === updated.id ? updated : item))
+    );
+    recordAuditEvent({
+      category: 'RFX_SPEC_CHANGE',
+      actionTitle: 'Updated RFQ Line Item Specification',
+      targetEntity: `LineItem:${updated.id}`,
+      previousValue: prevItem
+        ? `qty=${prevItem.quantity}, base=₹${prevItem.baselineUnitPriceInr}`
+        : 'N/A',
+      newValue: `qty=${updated.quantity}, base=₹${updated.baselineUnitPriceInr}`,
+      reasonOrComment: `Updated RFQ line item specification/quantity for ${updated.id}.`,
+    });
+  };
+
+  // Invite new vendor & initialise quotation cells + questionnaire responses
+  const handleInviteVendor = (newVendorInput: {
+    name: string;
+    location: string;
+    contactPerson: string;
+    contactEmail: string;
+    documentFormat: Vendor['documentFormat'];
+    deliveryLeadTimeDays: number;
+    paymentTermsQuoted: string;
+  }) => {
+    const nextIdx = vendors.length + 1;
+    const shortName = newVendorInput.name.split(' ').slice(0, 2).join(' ');
+    const newVendor: Vendor = {
+      id: `V-CUSTOM-${nextIdx}`,
+      code: `VEND-0${nextIdx}`,
+      name: newVendorInput.name,
+      shortName,
+      location: newVendorInput.location,
+      contactPerson: newVendorInput.contactPerson,
+      contactEmail: newVendorInput.contactEmail,
+      submissionTimestamp: 'Invited (Quotation Seeded)',
+      documentFormat: newVendorInput.documentFormat,
+      documentFileName: `${shortName.replace(/[^a-zA-Z0-9]/g, '_')}_Quotation_2026.${
+        newVendorInput.documentFormat.includes('.xlsx')
+          ? 'xlsx'
+          : newVendorInput.documentFormat.includes('.pdf')
+          ? 'pdf'
+          : newVendorInput.documentFormat.includes('.docx')
+          ? 'docx'
+          : newVendorInput.documentFormat.includes('.jpg')
+          ? 'jpg'
+          : 'eml'
+      }`,
+      documentSize: '210 KB',
+      documentScenarioSummary: `Onboarded supplier submission for all ${lineItems.length} RFQ items with full mandatory quality compliance.`,
+      itemsQuotedCount: lineItems.length,
+      totalItemsCount: lineItems.length,
+      questionnaireStatus: 'Completed',
+      processingStatus: 'unextracted',
+      extractionConfidencePct: 95.0,
+      validationStatus: 'Pending Extraction',
+      deliveryLeadTimeDays: newVendorInput.deliveryLeadTimeDays,
+      paymentTermsQuoted: newVendorInput.paymentTermsQuoted,
+      freightPolicy: 'Included (DDP Hyderabad)',
+      freightExtraPct: 0,
+      footnoteDiscountPct: 0,
+      gstPolicy: '18% GST Extra (Standard)',
+    };
+
+    const { quoteCells: newVendorCells, questionnaireResponses: newVendorResponses } =
+      buildInitialRecordsForInvitedVendor(
+        newVendor,
+        lineItems,
+        questions,
+        true
+      );
+    setVendors((prev) => [...prev, newVendor]);
+    setQuoteCells((prev) => [...prev, ...newVendorCells]);
+    setResponses((prev) => [...prev, ...newVendorResponses]);
+    setScenarioConfig((prev) => ({
+      ...prev,
+      includedVendorIds: [...prev.includedVendorIds, newVendor.id],
+    }));
+    recordAuditEvent({
+      category: 'VENDOR_INVITATION',
+      actionTitle: 'Invited Supplier & Initialised Quotation/Questionnaire Records',
+      targetEntity: `Vendor:${newVendor.id}`,
+      previousValue: `VendorsCount=${vendors.length}`,
+      newValue: `Invited ${newVendor.name} (${newVendor.code}) with ${newVendorCells.length} quote cells & ${newVendorResponses.length} questionnaire records`,
+      reasonOrComment: `Onboarded supplier ${newVendor.name} into RFQ event PRJ-HYD-2026-004.`,
+    });
+    showToast(
+      `Invited ${newVendor.name} (${newVendor.code}). Initialised ${newVendorCells.length} quotation cells and ${newVendorResponses.length} questionnaire records.`,
+      'success'
+    );
+  };
+
+  // Update central commercial terms
+  const handleUpdateCommercialTerms = (updated: CommercialTerms) => {
+    const prevSnapshot = JSON.stringify(commercialTerms);
+    setCommercialTerms(updated);
+    recordAuditEvent({
+      category: 'RFX_SPEC_CHANGE',
+      actionTitle: 'Updated Central RFQ Commercial Terms',
+      targetEntity: 'RFQ:CommercialTerms',
+      previousValue: prevSnapshot,
+      newValue: JSON.stringify(updated),
+      reasonOrComment: 'Updated RFQ baseline commercial & delivery terms.',
+    });
+  };
+
+  // Update central governance settings
+  const handleUpdateGovernanceSettings = (updated: GovernanceSettings) => {
+    const prevSnapshot = JSON.stringify(governanceSettings);
+    setGovernanceSettings(updated);
+    recordAuditEvent({
+      category: 'GOVERNANCE_SETTINGS',
+      actionTitle: 'Updated Platform Governance Guardrails',
+      targetEntity: 'Platform:GovernanceSettings',
+      previousValue: prevSnapshot,
+      newValue: JSON.stringify(updated),
+      reasonOrComment: `Updated governance guardrails (OCR Threshold: ${updated.ocrThresholdPct}%, GST: ${updated.gstBaselinePct}%, Block Historical: ${updated.blockHistoricalRates}).`,
+    });
+  };
+
+  // Update scenario configuration with audit logging
+  const handleUpdateScenarioConfig = (updated: ScenarioConfig) => {
+    const prevSummary = `${scenarioConfig.strategy} | QA=${scenarioConfig.enforceMandatoryQualityGate} | FX=${scenarioConfig.usdToInrRate} | Vendors=${scenarioConfig.includedVendorIds.length}`;
+    const nextSummary = `${updated.strategy} | QA=${updated.enforceMandatoryQualityGate} | FX=${updated.usdToInrRate} | Vendors=${updated.includedVendorIds.length}`;
+    setScenarioConfig(updated);
+    if (prevSummary !== nextSummary) {
+      recordAuditEvent({
+        category: 'SCENARIO_SNAPSHOT',
+        actionTitle: 'Modified Scenario Simulation Parameters',
+        targetEntity: `ScenarioConfig:${updated.id}`,
+        previousValue: prevSummary,
+        newValue: nextSummary,
+        reasonOrComment: `Modified active scenario parameters (${updated.name}).`,
+      });
+    }
+  };
+
+  // Save scenario snapshot into persistent central state
+  const handleSaveScenarioSnapshot = (snapshotName: string) => {
+    const snapshot: SavedScenarioSnapshot = {
+      id: `SNAP-${Date.now().toString(36).toUpperCase()}`,
+      name: snapshotName,
+      savedAt: new Date().toISOString(),
+      savedByRole: activeRole,
+      config: {
+        ...scenarioConfig,
+        includedVendorIds: [...scenarioConfig.includedVendorIds],
+      },
+      result: activeScenarioResult,
+    };
+    setSavedScenarioSnapshots((prev) => [snapshot, ...prev]);
+    recordAuditEvent({
+      category: 'SCENARIO_SNAPSHOT',
+      actionTitle: 'Saved Persistent Scenario Snapshot',
+      targetEntity: `ScenarioSnapshot:${snapshot.id}`,
+      previousValue: `SnapshotsCount=${savedScenarioSnapshots.length}`,
+      newValue: `${snapshot.name} (Total Spend: ₹${Math.round(snapshot.result.totalProcurementCostInr)})`,
+      reasonOrComment: `Saved scenario snapshot "${snapshotName}" for cross-module comparison.`,
+    });
+    showToast(
+      `Saved scenario snapshot "${snapshotName}". Available across modules and in Strategy B comparison.`,
+      'success'
+    );
+  };
+
+  // Load saved scenario snapshot
+  const handleLoadScenarioSnapshot = (snapshot: SavedScenarioSnapshot) => {
+    setScenarioConfig({
+      ...snapshot.config,
+      includedVendorIds: [...snapshot.config.includedVendorIds],
+    });
+    recordAuditEvent({
+      category: 'SCENARIO_SNAPSHOT',
+      actionTitle: 'Loaded Saved Scenario Snapshot',
+      targetEntity: `ScenarioSnapshot:${snapshot.id}`,
+      previousValue: scenarioConfig.name,
+      newValue: snapshot.config.name,
+      reasonOrComment: `Loaded saved scenario snapshot "${snapshot.name}".`,
+    });
+    showToast(`Loaded saved scenario snapshot "${snapshot.name}".`, 'info');
   };
 
   // Extract single vendor document
@@ -184,6 +590,14 @@ export default function App() {
         })
       );
       const targetVendor = vendors.find((v) => v.id === vendorId);
+      recordAuditEvent({
+        category: 'EXTRACTION',
+        actionTitle: 'Extracted Supplier Quotation Document',
+        targetEntity: `Vendor:${vendorId}`,
+        previousValue: 'processingStatus=unextracted',
+        newValue: 'processingStatus=extracted_NeedsReview',
+        reasonOrComment: `Extracted ${targetVendor?.itemsQuotedCount || 30} items from ${targetVendor?.documentFileName}.`,
+      });
       showToast(
         `Extracted ${targetVendor?.itemsQuotedCount || 30} items from ${targetVendor?.documentFileName} (${targetVendor?.extractionConfidencePct}% confidence).`,
         'success'
@@ -217,6 +631,15 @@ export default function App() {
         }))
       );
       setIsExtractingAll(false);
+      recordAuditEvent({
+        category: 'EXTRACTION',
+        actionTitle: 'Batch-Extracted All Supplier Submissions',
+        targetEntity: 'VendorSubmissions:All',
+        previousValue: 'unextracted',
+        newValue: 'extracted_NeedsReview (5 submissions)',
+        reasonOrComment:
+          'Batch-extracted all pending vendor quotation documents (.xlsx, .pdf, .docx, .jpg, .eml).',
+      });
       showToast(
         'Processed all 5 vendor submissions (.xlsx, .pdf, .docx, .jpg, .eml). 139 quoted cells extracted; 8 exceptions queued.',
         'success'
@@ -239,6 +662,14 @@ export default function App() {
       )
     );
     const v = vendors.find((vend) => vend.id === vendorId);
+    recordAuditEvent({
+      category: 'EXTRACTION',
+      actionTitle: 'Buyer Verified Extracted Supplier Submission',
+      targetEntity: `Vendor:${vendorId}`,
+      previousValue: v?.processingStatus || 'extracted_NeedsReview',
+      newValue: 'verified',
+      reasonOrComment: `Buyer verified extracted submission for ${v?.name}.`,
+    });
     showToast(`Marked ${v?.name} extraction as Buyer Verified.`, 'success');
   };
 
@@ -252,6 +683,14 @@ export default function App() {
       )
     );
     const v = vendors.find((vend) => vend.id === vendorId);
+    recordAuditEvent({
+      category: 'EXTRACTION',
+      actionTitle: 'Rejected Supplier Submission',
+      targetEntity: `Vendor:${vendorId}`,
+      previousValue: v?.processingStatus || 'extracted_NeedsReview',
+      newValue: 'rejected',
+      reasonOrComment: `Rejected supplier submission from ${v?.name}.`,
+    });
     showToast(`Rejected submission from ${v?.name}.`, 'warning');
   };
 
@@ -270,32 +709,52 @@ export default function App() {
       )
     );
     const v = vendors.find((vend) => vend.id === vendorId);
+    recordAuditEvent({
+      category: 'EXCEPTION_RESOLUTION',
+      actionTitle: 'Requested Supplier Clarification',
+      targetEntity: `Vendor:${vendorId}`,
+      previousValue: v?.validationStatus || 'Exceptions Found',
+      newValue: 'Clarification Requested',
+      reasonOrComment: note,
+    });
     showToast(`Clarification request dispatched to ${v?.name}.`, 'info');
   };
 
   // Upload revision document
   const handleUploadRevision = (vendorId: string, fileName: string) => {
+    const v = vendors.find((vend) => vend.id === vendorId);
     setVendors((prev) =>
-      prev.map((v) =>
-        v.id === vendorId
+      prev.map((vend) =>
+        vend.id === vendorId
           ? {
-              ...v,
+              ...vend,
               documentFileName: fileName,
               submissionTimestamp: 'Just now (Revision)',
               processingStatus: 'extracted_NeedsReview',
             }
-          : v
+          : vend
       )
     );
+    recordAuditEvent({
+      category: 'EXTRACTION',
+      actionTitle: 'Uploaded Revised Quotation Document',
+      targetEntity: `Vendor:${vendorId}`,
+      previousValue: v?.documentFileName || 'Original Document',
+      newValue: fileName,
+      reasonOrComment: `Uploaded revised quotation document ${fileName}.`,
+    });
     showToast(`Uploaded ${fileName} and extracted updated fields.`, 'success');
   };
 
-  // Verify individual quote cell & unblock comparison
+  // Verify individual quote cell & preserve original formula rate on manual override
   const handleVerifyCell = (
     itemId: string,
     vendorId: string,
     newPriceInr?: number
   ) => {
+    const existingCell = quoteCells.find(
+      (c) => c.itemId === itemId && c.vendorId === vendorId
+    );
     setVendors((prev) =>
       prev.map((v) =>
         v.id === vendorId && v.processingStatus === 'unextracted'
@@ -307,18 +766,7 @@ export default function App() {
     setQuoteCells((prev) =>
       prev.map((cell) => {
         if (cell.itemId !== itemId || cell.vendorId !== vendorId) return cell;
-        const resolvedPrice =
-          newPriceInr ??
-          cell.normalisedUnitPriceInr ??
-          cell.provisionalUnitPriceInr ??
-          0;
-        return {
-          ...cell,
-          normalisedUnitPriceInr: resolvedPrice,
-          buyerVerified: true,
-          isComparable: true,
-          validationStatus: 'buyer_verified',
-        };
+        return applyManualCellOverride(cell, newPriceInr);
       })
     );
 
@@ -330,13 +778,66 @@ export default function App() {
       )
     );
 
+    recordAuditEvent({
+      category: 'CELL_VERIFICATION',
+      actionTitle: newPriceInr
+        ? 'Applied Manual Rate Override (Original Formula Preserved)'
+        : 'Buyer Verified Quote Cell Normalisation',
+      targetEntity: `QuoteCell:${itemId}:${vendorId}`,
+      previousValue: `price=${existingCell?.normalisedUnitPriceInr ?? existingCell?.provisionalUnitPriceInr ?? 'null'}, status=${existingCell?.validationStatus}`,
+      newValue: `price=${newPriceInr ?? existingCell?.normalisedUnitPriceInr ?? existingCell?.provisionalUnitPriceInr}, status=buyer_verified (originalFormulaPreserved=true)`,
+      reasonOrComment: newPriceInr
+        ? `Manual commercial rate override applied to ${itemId} (${vendorId}); original formula preserved.`
+        : `Buyer verified normalisation rate for ${itemId} (${vendorId}).`,
+    });
+
     showToast(
       `Buyer verified ${itemId} for ${vendorId} (${
         newPriceInr ? '₹' + newPriceInr.toFixed(2) : 'Approved'
-      }). Cell is now comparable.`,
+      }). Original formula preserved.`,
       'success'
     );
     setEvidenceTarget(null);
+  };
+
+  // Restore overridden cell to original normalisation formula (creates compensating audit event)
+  const handleRestoreCellFormula = (itemId: string, vendorId: string) => {
+    const existingCell = quoteCells.find(
+      (c) => c.itemId === itemId && c.vendorId === vendorId
+    );
+    if (!existingCell) return;
+
+    const restored = restoreCellToOriginalFormula(existingCell);
+    setQuoteCells((prev) =>
+      prev.map((cell) =>
+        cell.itemId === itemId && cell.vendorId === vendorId ? restored : cell
+      )
+    );
+
+    const priorOverrideEvent = auditLog.find(
+      (e) =>
+        e.targetEntity === `QuoteCell:${itemId}:${vendorId}` &&
+        e.category === 'CELL_VERIFICATION'
+    );
+
+    recordAuditEvent({
+      category: 'CELL_OVERRIDE_RESTORE',
+      actionTitle: 'Compensating Reversal: Restored Original Formula Rate',
+      targetEntity: `QuoteCell:${itemId}:${vendorId}`,
+      previousValue: `overridePrice=${existingCell.normalisedUnitPriceInr}`,
+      newValue: `restoredFormulaPrice=${restored.normalisedUnitPriceInr}, status=${restored.validationStatus}`,
+      reasonOrComment: `Compensating reversal (${priorOverrideEvent?.id || 'prior override'}): Restored ${itemId} (${vendorId}) to original deterministic normalisation formula without deleting prior audit history.`,
+      isCompensatingEvent: true,
+    });
+
+    showToast(
+      `Restored ${itemId} (${vendorId}) to original formula rate (₹${
+        restored.normalisedUnitPriceInr?.toFixed(2) ??
+        restored.provisionalUnitPriceInr?.toFixed(2) ??
+        '0.00'
+      }). Compensating audit event recorded.`,
+      'info'
+    );
   };
 
   // Resolve exception from Exception Queue with full multi-item & rule synchronization
@@ -353,20 +854,21 @@ export default function App() {
       )
     );
 
+    recordAuditEvent({
+      category: 'EXCEPTION_RESOLUTION',
+      actionTitle: 'Resolved Extraction Exception',
+      targetEntity: `Exception:${exceptionId}`,
+      previousValue: targetExc.status,
+      newValue: 'Resolved (Buyer Verified)',
+      reasonOrComment: `Resolved exception "${targetExc.title}" (${targetExc.itemId} / ${targetExc.vendorId}).`,
+    });
+
     if (exceptionId === 'EXC-002') {
-      // Unblock all 3 EcoWrap historical rate items (PKG-HYD-009, PKG-HYD-010, PKG-HYD-018) and verify CONV-008
       const historicalItems = ['PKG-HYD-009', 'PKG-HYD-010', 'PKG-HYD-018'];
       setQuoteCells((prev) =>
         prev.map((cell) => {
           if (cell.vendorId === 'V-ECOWRAP' && historicalItems.includes(cell.itemId)) {
-            return {
-              ...cell,
-              normalisedUnitPriceInr:
-                cell.normalisedUnitPriceInr ?? cell.provisionalUnitPriceInr ?? 0,
-              buyerVerified: true,
-              isComparable: true,
-              validationStatus: 'buyer_verified',
-            };
+            return applyManualCellOverride(cell);
           }
           return cell;
         })
@@ -422,11 +924,7 @@ export default function App() {
       setQuoteCells((prev) =>
         prev.map((cell) => {
           if (cell.vendorId === 'V-SOUTHERN' && lowOcrItems.includes(cell.itemId)) {
-            return {
-              ...cell,
-              buyerVerified: true,
-              validationStatus: 'buyer_verified',
-            };
+            return applyManualCellOverride(cell);
           }
           return cell;
         })
@@ -468,20 +966,12 @@ export default function App() {
             rule.affectedItemIds.includes(c.itemId) &&
             c.quoted
           ) {
-            return {
-              ...c,
-              normalisedUnitPriceInr:
-                c.normalisedUnitPriceInr ?? c.provisionalUnitPriceInr,
-              isComparable: true,
-              buyerVerified: true,
-              validationStatus: 'buyer_verified',
-            };
+            return applyManualCellOverride(c);
           }
           return c;
         })
       );
 
-      // Sync corresponding exceptions if applicable
       const linkedExcId =
         ruleId === 'CONV-007'
           ? 'EXC-001'
@@ -498,6 +988,15 @@ export default function App() {
         );
       }
 
+      recordAuditEvent({
+        category: 'RULE_VERIFICATION',
+        actionTitle: 'Buyer Verified Commercial Standardisation Rule',
+        targetEntity: `ConversionRule:${ruleId}`,
+        previousValue: rule.verificationStatus,
+        newValue: 'Buyer Verified',
+        reasonOrComment: `Verified conversion rule ${ruleId} (${rule.conversionFormula}) affecting ${rule.affectedItemIds.length} items.`,
+      });
+
       showToast(
         `Verified Standardisation Rule ${ruleId}. Affected items (${rule.affectedItemIds.length}) unblocked in Bid Matrix.`,
         'success'
@@ -505,7 +1004,271 @@ export default function App() {
     }
   };
 
-  // Export matrix to CSV helper
+  // Sequential 3-Stage Award Approval Sign-off with Server-Side & Domain Role Enforcement
+  const handleSignoffApprovalStage = async (
+    stageId: ApprovalStageId,
+    comment: string
+  ) => {
+    const validation = validateScenarioForAwardLock(
+      scenarioConfig,
+      activeScenarioResult
+    );
+    if (!validation.valid) {
+      showToast(validation.errors[0] || 'Cannot approve zero-allocation award.', 'warning');
+      return;
+    }
+
+    const actorIdentity = ROLE_ACTOR_IDENTITY[activeRole];
+
+    // Also validate via server-side role enforcement endpoint (/api/approvals/signoff)
+    try {
+      const response = await fetch('/api/approvals/signoff', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-procureiq-role': activeRole,
+          'x-procureiq-actor': actorIdentity,
+        },
+        body: JSON.stringify({
+          stageId,
+          currentStages: approvalStages,
+          decisionFingerprint: currentFingerprint,
+          comment,
+          awardedLineItemsCount: activeScenarioResult.awardedLineItemsCount,
+          includedVendorsCount: scenarioConfig.includedVendorIds.length,
+        }),
+      });
+      if (response.ok) {
+        const payload = await response.json();
+        if (payload.success && payload.updatedStages) {
+          setApprovalStages(payload.updatedStages);
+          recordAuditEvent({
+            category: 'AWARD_APPROVAL',
+            actionTitle: `Signed Off Approval Stage ${stageId}`,
+            targetEntity: `ApprovalStage:${stageId}`,
+            previousValue: 'pending/stale',
+            newValue: `approved (fingerprint=${currentFingerprint})`,
+            reasonOrComment: comment,
+          });
+          showToast(
+            `Signed off ${stageId} as ${actorIdentity}. Bound to decision snapshot ${currentFingerprint}.`,
+            'success'
+          );
+          return;
+        }
+      } else {
+        const errPayload = await response.json().catch(() => null);
+        if (errPayload?.error?.message) {
+          showToast(errPayload.error.message, 'warning');
+          return;
+        }
+      }
+    } catch {
+      // Fallback to deterministic local domain execution if offline
+    }
+
+    const localResult = executeSequentialApprovalSignoff({
+      stages: approvalStages,
+      targetStageId: stageId,
+      actorName: actorIdentity,
+      actorRole: activeRole,
+      currentFingerprint,
+      scenarioConfig,
+      scenarioResult: activeScenarioResult,
+      comment,
+    });
+
+    if (!localResult.success) {
+      showToast(localResult.error || 'Approval blocked by governance rules.', 'warning');
+      return;
+    }
+
+    setApprovalStages(localResult.updatedStages);
+    recordAuditEvent({
+      category: 'AWARD_APPROVAL',
+      actionTitle: `Signed Off Approval Stage ${stageId}`,
+      targetEntity: `ApprovalStage:${stageId}`,
+      previousValue: 'pending/stale',
+      newValue: `approved (fingerprint=${currentFingerprint})`,
+      reasonOrComment: comment,
+    });
+    showToast(
+      `Signed off ${stageId} as ${actorIdentity}. Bound to decision snapshot ${currentFingerprint}.`,
+      'success'
+    );
+  };
+
+  // Release 2 — Apply a SandboxScenarioDefinition to the central application state
+  const applyScenarioDefinitionToWorkspace = (
+    scenario: SandboxScenarioDefinition,
+    initialExtractionState: 'unextracted' | 'extracted_NeedsReview',
+    actionLabel: string
+  ) => {
+    const adaptedVendors = scenario.dataset.vendors.map((v) => ({
+      ...v,
+      processingStatus: initialExtractionState,
+      validationStatus:
+        initialExtractionState === 'unextracted'
+          ? ('Pending Extraction' as const)
+          : v.id === 'V-SOUTHERN'
+          ? ('Disqualified on Quality' as const)
+          : v.id === 'V-ECOWRAP' || v.id === 'V-PRIMEPACK' || v.id === 'V-GLOBAL'
+          ? ('Exceptions Found' as const)
+          : ('Verified' as const),
+    }));
+
+    setActiveSandboxScenarioId(scenario.id);
+    setLineItems(structuredClone(scenario.dataset.lineItems));
+    setVendors(adaptedVendors);
+    setQuoteCells(structuredClone(scenario.dataset.quoteCells));
+    setExceptions(structuredClone(scenario.dataset.exceptions));
+    setConversionRules(structuredClone(scenario.dataset.conversionRules));
+    setQuestions(structuredClone(scenario.dataset.questions));
+    setResponses(structuredClone(scenario.dataset.responses));
+    setCommercialTerms(structuredClone(scenario.dataset.commercialTerms));
+    setGovernanceSettings(structuredClone(scenario.dataset.governanceSettings));
+    setScenarioConfig(structuredClone(scenario.dataset.defaultScenarioConfig));
+    setAdversarialPayloads(structuredClone(scenario.dataset.adversarialPayloads));
+    setApprovalStages(INITIAL_APPROVAL_STAGES);
+    setAwardApprovedByBuyer(false);
+
+    recordAuditEvent({
+      category: 'SANDBOX_SCENARIO',
+      actionTitle: actionLabel,
+      targetEntity: `SandboxScenario:${scenario.id}`,
+      previousValue: activeSandboxScenarioId,
+      newValue: `${scenario.id} (${scenario.dataset.lineItems.length}×${scenario.dataset.vendors.length}, mode=${initialExtractionState})`,
+      reasonOrComment: `${actionLabel}: Loaded synthetic scenario "${scenario.title}" in Local Development Simulation mode (org=${simulatedOrgId}, env=${environmentScope}).`,
+    });
+  };
+
+  // Release 2 — Activate Curated Sandbox Scenario via Backend API + Central State
+  const handleActivateSandboxScenario = async (
+    scenarioId: string,
+    initialExtractionState: 'unextracted' | 'extracted_NeedsReview' = 'extracted_NeedsReview'
+  ) => {
+    try {
+      const res = await fetch('/api/sandbox/activate', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-procureiq-org-id': simulatedOrgId,
+          'x-procureiq-env': 'sandbox',
+          'x-procureiq-role': activeRole,
+          'x-procureiq-actor': ROLE_ACTOR_IDENTITY[activeRole],
+        },
+        body: JSON.stringify({ scenarioId, initialExtractionState }),
+      });
+      if (res.ok) {
+        const payload = await res.json();
+        if (payload.session?.scenarioDefinition) {
+          setEnvironmentScope('sandbox');
+          applyScenarioDefinitionToWorkspace(
+            payload.session.scenarioDefinition,
+            initialExtractionState,
+            `Activated Sandbox Scenario ${scenarioId}`
+          );
+          showToast(
+            `Activated Sandbox Scenario ${scenarioId} (${payload.verificationReport?.passedChecks}/${payload.verificationReport?.totalChecks} ground-truth assertions verified).`,
+            'success'
+          );
+          return;
+        }
+      }
+    } catch {
+      // Fallback to deterministic local scenario definition if offline
+    }
+
+    const found =
+      sandboxScenarios.find((s) => s.id === scenarioId) ??
+      CURATED_SANDBOX_SCENARIOS[0]!;
+    setEnvironmentScope('sandbox');
+    applyScenarioDefinitionToWorkspace(
+      found,
+      initialExtractionState,
+      `Activated Sandbox Scenario ${found.id}`
+    );
+    showToast(`Activated Sandbox Scenario ${found.id}: ${found.title}.`, 'success');
+  };
+
+  // Release 2 — Generate Custom Parametric Sandbox Scenario via Backend API + Central State
+  const handleGenerateCustomSandboxScenario = async (
+    config: ParametricSandboxGeneratorConfig
+  ) => {
+    try {
+      const res = await fetch('/api/sandbox/generate', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-procureiq-org-id': simulatedOrgId,
+          'x-procureiq-env': 'sandbox',
+          'x-procureiq-role': activeRole,
+          'x-procureiq-actor': ROLE_ACTOR_IDENTITY[activeRole],
+        },
+        body: JSON.stringify(config),
+      });
+      if (res.ok) {
+        const payload = await res.json();
+        const generatedScenario: SandboxScenarioDefinition | undefined =
+          payload.session?.scenarioDefinition;
+        if (generatedScenario) {
+          setSandboxScenarios((prev) => [
+            generatedScenario,
+            ...prev.filter((s) => s.id !== generatedScenario.id),
+          ]);
+          setEnvironmentScope('sandbox');
+          applyScenarioDefinitionToWorkspace(
+            generatedScenario,
+            config.initialExtractionState,
+            `Generated Parametric Scenario ${generatedScenario.id}`
+          );
+          showToast(
+            `Generated & activated parametric scenario ${generatedScenario.id} (${config.lineItemCount} SKUs × ${config.vendorCount} Suppliers, Seed #${config.seedNumber}).`,
+            'success'
+          );
+          return;
+        }
+      }
+    } catch {
+      // Fallback to local deterministic generator
+    }
+
+    const generated = generateParametricSandboxScenario(config);
+    setSandboxScenarios((prev) => [
+      generated,
+      ...prev.filter((s) => s.id !== generated.id),
+    ]);
+    setEnvironmentScope('sandbox');
+    applyScenarioDefinitionToWorkspace(
+      generated,
+      config.initialExtractionState,
+      `Generated Parametric Scenario ${generated.id}`
+    );
+    showToast(
+      `Generated & activated parametric scenario ${generated.id} (Seed #${config.seedNumber}).`,
+      'success'
+    );
+  };
+
+  // Release 2 — Reset Active Sandbox Scenario (Defect D-05 fix: explicit DEMO_RESET audit event)
+  const handleResetActiveSandboxScenario = async (
+    initialExtractionState: 'unextracted' | 'extracted_NeedsReview' = 'unextracted'
+  ) => {
+    await handleActivateSandboxScenario(
+      activeSandboxScenarioId,
+      initialExtractionState
+    );
+    recordAuditEvent({
+      category: 'DEMO_RESET',
+      actionTitle: 'Reset Active Sandbox Scenario to Documented Baseline',
+      targetEntity: `SandboxScenario:${activeSandboxScenarioId}`,
+      previousValue: 'modified_workspace_state',
+      newValue: `baseline_${initialExtractionState}`,
+      reasonOrComment: `Reset sandbox scenario ${activeSandboxScenarioId} to documented baseline (${initialExtractionState}).`,
+    });
+  };
+
+  // Export matrix to CSV helper (Defect D-04 fix: dynamic vendor columns)
   const handleExportMatrixCsv = () => {
     const headers = [
       'Item ID',
@@ -515,11 +1278,9 @@ export default function App() {
       'Quantity',
       'UOM',
       'Baseline INR',
-      'Apex Packaging INR',
-      'Global Corrugators INR',
-      'PrimePack Solutions INR',
-      'Southern Box Mfg (Disq) INR',
-      'EcoWrap Packaging INR',
+      ...vendors.map(
+        (v) => `${v.name.replace(/,/g, '')} INR`
+      ),
     ];
     const rows = lineItems.map((item) => {
       const getVal = (vId: string) => {
@@ -537,11 +1298,7 @@ export default function App() {
         item.quantity,
         item.standardUom,
         item.baselineUnitPriceInr,
-        getVal('V-APEX'),
-        getVal('V-GLOBAL'),
-        getVal('V-PRIMEPACK'),
-        getVal('V-SOUTHERN'),
-        getVal('V-ECOWRAP'),
+        ...vendors.map((v) => getVal(v.id)),
       ].join(',');
     });
     const csvContent = '\uFEFF' + [headers.join(','), ...rows].join('\n');
@@ -549,12 +1306,15 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'Hyderabad_Packaging_2026_Bid_Comparison.csv';
+    a.download = `ProcureIQ_${activeSandboxScenarioId}_Bid_Comparison_${lineItems.length}x${vendors.length}.csv`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-    showToast('Exported 30×5 Bid Comparison Matrix to Excel-compatible CSV.', 'success');
+    showToast(
+      `Exported ${lineItems.length}×${vendors.length} Bid Comparison Matrix to Excel-compatible CSV.`,
+      'success'
+    );
   };
 
   // Global search matching
@@ -616,7 +1376,11 @@ export default function App() {
     : true;
 
   return (
-    <div className="min-h-screen flex bg-[#FAFAFC] text-[#18181B]">
+    <div
+      className={`h-screen overflow-hidden flex bg-[#FAFAFC] text-[#18181B] ${
+        darkMode ? 'dark' : ''
+      }`}
+    >
       {/* Slim Collapsible Enterprise Sidebar (232px expanded, 64px collapsed) */}
       <aside
         className={`fixed inset-y-0 left-0 z-40 bg-[#18181B] text-slate-300 flex flex-col justify-between border-r border-slate-800/80 transition-all duration-200 lg:translate-x-0 lg:static lg:shrink-0 ${
@@ -719,30 +1483,34 @@ export default function App() {
           <div className="p-3 m-2.5 rounded-md bg-white/[0.04] border border-slate-800/90 space-y-1.5 text-[11px]">
             <div className="flex items-center justify-between text-slate-400">
               <span>Event Status</span>
-              <span className="font-mono text-emerald-400">INR · 30 SKUs</span>
+              <span className="font-mono text-emerald-400">
+                INR · {lineItems.length} SKUs
+              </span>
             </div>
             <div className="font-medium text-white truncate">
-              Hyderabad Packaging – 2026
+              {commercialTerms.rfqTitle}
             </div>
             <div className="text-slate-400 flex items-center justify-between pt-1 border-t border-slate-800/80">
               <span>Extracted Quotes</span>
-              <span className="font-mono text-white">{5 - unextractedCount} / 5</span>
+              <span className="font-mono text-white">
+                {vendors.length - unextractedCount} / {vendors.length}
+              </span>
             </div>
           </div>
         ) : (
           <div className="p-2 flex justify-center border-t border-slate-800/80">
             <span
               className="text-[10px] font-mono text-emerald-400"
-              title={`${5 - unextractedCount}/5 Extracted`}
+              title={`${vendors.length - unextractedCount}/${vendors.length} Extracted`}
             >
-              {5 - unextractedCount}/5
+              {vendors.length - unextractedCount}/{vendors.length}
             </span>
           </div>
         )}
       </aside>
 
       {/* Main Content Area */}
-      <div className="flex-1 flex flex-col min-w-0">
+      <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
         {/* Slim Enterprise Top Navigation Bar (Section 3) */}
         <header className="h-14 bg-white border-b border-slate-200/90 px-4 lg:px-6 flex items-center justify-between gap-4 sticky top-0 z-30">
           {/* Left: Mobile toggle + Breadcrumb Navigation + Project Selector */}
@@ -875,8 +1643,17 @@ export default function App() {
             )}
           </div>
 
-          {/* Right: Quick Extract Action, Notifications, Help, User Profile */}
+          {/* Right: Sandbox Indicator, Quick Extract Action, Audit Trail Button, Notifications, Help, User Profile */}
           <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              onClick={() => handleNavigate('procurement-sandbox')}
+              className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-mono font-medium text-[#6161F5] bg-[#6161F5]/[0.08] hover:bg-[#6161F5]/[0.14] border border-[#6161F5]/20 rounded-md transition-colors cursor-pointer"
+              title="Open Integrated Procurement Sandbox & Ground-Truth Assertion Runner"
+            >
+              <FlaskConical className="w-3.5 h-3.5 text-[#6161F5]" />
+              <span>{environmentScope.toUpperCase()}: {activeSandboxScenarioId}</span>
+            </button>
+
             {unextractedCount > 0 && (
               <button
                 onClick={handleExtractAllVendors}
@@ -887,6 +1664,19 @@ export default function App() {
                 <span>Extract All ({unextractedCount})</span>
               </button>
             )}
+
+            {/* Temporary In-Memory Audit Log Button */}
+            <button
+              onClick={() => setShowAuditModal(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-slate-700 bg-[#FAFAFC] hover:bg-slate-100 border border-slate-200/90 rounded-md transition-colors cursor-pointer"
+              title="Inspect Temporary In-Memory Audit Event Log"
+            >
+              <History className="w-3.5 h-3.5 text-[#6161F5]" />
+              <span className="hidden lg:inline">Audit Log</span>
+              <span className="font-mono text-[10px] px-1.5 py-0.2 bg-slate-200/80 text-slate-800 rounded">
+                {auditLog.length}
+              </span>
+            </button>
 
             {/* Notification Bell */}
             <div className="relative">
@@ -940,6 +1730,20 @@ export default function App() {
               )}
             </div>
 
+            {/* Light / Dark Mode Theme Toggle */}
+            <button
+              onClick={() => setDarkMode((prev) => !prev)}
+              className="p-1.5 text-slate-500 hover:text-[#18181B] hover:bg-slate-100 rounded-md cursor-pointer"
+              aria-label={darkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+              title={darkMode ? 'Switch to Crisp Light Mode' : 'Switch to Enterprise Dark Mode'}
+            >
+              {darkMode ? (
+                <Sun className="w-4 h-4 text-amber-400" />
+              ) : (
+                <Moon className="w-4 h-4" />
+              )}
+            </button>
+
             {/* Help Button */}
             <button
               onClick={() => setShowHelpModal(true)}
@@ -974,12 +1778,21 @@ export default function App() {
                 <div className="absolute right-0 mt-2 w-60 bg-white border border-slate-200 rounded-lg shadow-xl p-3 z-50 space-y-1.5 text-xs">
                   <div className="pb-2 border-b border-slate-100">
                     <div className="font-semibold text-[#18181B]">
-                      {PROJECT_METADATA.buyerLead}
+                      {ROLE_ACTOR_IDENTITY[activeRole]}
                     </div>
                     <div className="text-[11px] text-slate-500">
-                      Strategic Sourcing · Hyderabad Plant
+                      Simulated Role: {activeRole}
                     </div>
                   </div>
+                  <button
+                    onClick={() => {
+                      setShowProfileMenu(false);
+                      setShowAuditModal(true);
+                    }}
+                    className="w-full text-left px-2.5 py-1.5 hover:bg-slate-100 rounded text-slate-700 cursor-pointer"
+                  >
+                    Inspect Audit Event Log ({auditLog.length})
+                  </button>
                   <button
                     onClick={() => {
                       setShowProfileMenu(false);
@@ -1004,8 +1817,8 @@ export default function App() {
           </div>
         </header>
 
-        {/* Main Workspace Container */}
-        <main className="flex-1 p-5 lg:p-6 max-w-[1600px] w-full mx-auto">
+        {/* Main Workspace Container (Overview scroll root-cause fix: flex-1 overflow-y-auto overscroll-contain) */}
+        <main className="flex-1 overflow-y-auto overscroll-contain p-5 lg:p-6 max-w-[1600px] w-full mx-auto">
           {activeWorkspace === 'overview' && (
             <OverviewView
               lineItems={lineItems}
@@ -1014,6 +1827,8 @@ export default function App() {
               exceptions={exceptions}
               questions={questions}
               responses={responses}
+              scenarioConfig={scenarioConfig}
+              governanceSettings={governanceSettings}
               onNavigate={handleNavigate}
               onExtractAllVendors={handleExtractAllVendors}
               isExtractingAll={isExtractingAll}
@@ -1025,26 +1840,42 @@ export default function App() {
               lineItems={lineItems}
               questions={questions}
               vendors={vendors}
-              onUpdateLineItem={(updated) =>
-                setLineItems((prev) =>
-                  prev.map((item) => (item.id === updated.id ? updated : item))
-                )
-              }
-              onAddLineItem={(newItem) => setLineItems((prev) => [...prev, newItem])}
-              onApproveAllItems={() =>
+              commercialTerms={commercialTerms}
+              onUpdateCommercialTerms={handleUpdateCommercialTerms}
+              onUpdateLineItem={handleUpdateLineItem}
+              onAddLineItem={handleAddLineItem}
+              onInviteVendor={handleInviteVendor}
+              onApproveAllItems={() => {
                 setLineItems((prev) =>
                   prev.map((item) => ({ ...item, approvalStatus: 'buyer_approved' }))
-                )
-              }
-              onToggleMandatoryQuestion={(questionId) =>
+                );
+                recordAuditEvent({
+                  category: 'RFX_SPEC_CHANGE',
+                  actionTitle: 'Approved All RFQ Line Items',
+                  targetEntity: 'LineItems:All',
+                  previousValue: 'mixed approvalStatus',
+                  newValue: `buyer_approved (${lineItems.length} items)`,
+                  reasonOrComment: 'Approved all RFQ line items for release.',
+                });
+              }}
+              onToggleMandatoryQuestion={(questionId) => {
+                const targetQ = questions.find((q) => q.id === questionId);
                 setQuestions((prev) =>
                   prev.map((q) =>
                     q.id === questionId
                       ? { ...q, mandatoryCriterion: !q.mandatoryCriterion }
                       : q
                   )
-                )
-              }
+                );
+                recordAuditEvent({
+                  category: 'RFX_SPEC_CHANGE',
+                  actionTitle: 'Toggled Mandatory Qualification Gate',
+                  targetEntity: `QuestionnaireQuestion:${questionId}`,
+                  previousValue: `mandatory=${targetQ?.mandatoryCriterion}`,
+                  newValue: `mandatory=${!targetQ?.mandatoryCriterion}`,
+                  reasonOrComment: `Toggled mandatory qualification gate on criterion ${questionId}.`,
+                });
+              }}
               onNotify={showToast}
             />
           )}
@@ -1091,20 +1922,31 @@ export default function App() {
               questions={questions}
               responses={responses}
               conversionRules={conversionRules}
+              governanceSettings={governanceSettings}
+              scenarioConfig={scenarioConfig}
               initialFilterHint={bidComparisonFilterHint}
               onOpenCellEvidence={(itemId, vendorId) =>
                 setEvidenceTarget({ itemId, vendorId })
               }
               onExtractAllVendors={handleExtractAllVendors}
-              onToggleMandatoryQuestion={(questionId) =>
+              onToggleMandatoryQuestion={(questionId) => {
+                const targetQ = questions.find((q) => q.id === questionId);
                 setQuestions((prev) =>
                   prev.map((q) =>
                     q.id === questionId
                       ? { ...q, mandatoryCriterion: !q.mandatoryCriterion }
                       : q
                   )
-                )
-              }
+                );
+                recordAuditEvent({
+                  category: 'RFX_SPEC_CHANGE',
+                  actionTitle: 'Toggled Mandatory Qualification Gate',
+                  targetEntity: `QuestionnaireQuestion:${questionId}`,
+                  previousValue: `mandatory=${targetQ?.mandatoryCriterion}`,
+                  newValue: `mandatory=${!targetQ?.mandatoryCriterion}`,
+                  reasonOrComment: `Toggled mandatory qualification gate on criterion ${questionId}.`,
+                });
+              }}
               onExportMatrixCsv={handleExportMatrixCsv}
             />
           )}
@@ -1129,9 +1971,32 @@ export default function App() {
               responses={responses}
               exceptions={exceptions}
               scenarioConfig={scenarioConfig}
-              onChangeScenarioConfig={setScenarioConfig}
+              governanceSettings={governanceSettings}
+              savedSnapshots={savedScenarioSnapshots}
+              onChangeScenarioConfig={handleUpdateScenarioConfig}
+              onSaveSnapshot={handleSaveScenarioSnapshot}
+              onLoadSnapshot={handleLoadScenarioSnapshot}
               onPromoteToAward={() => {
+                const validation = validateScenarioForAwardLock(
+                  scenarioConfig,
+                  activeScenarioResult
+                );
+                if (!validation.valid) {
+                  showToast(
+                    validation.errors[0] || 'Cannot promote zero-allocation scenario.',
+                    'warning'
+                  );
+                  return;
+                }
                 setActiveWorkspace('award-recommendations');
+                recordAuditEvent({
+                  category: 'SCENARIO_SNAPSHOT',
+                  actionTitle: 'Promoted Scenario to Award Recommendation',
+                  targetEntity: `ScenarioConfig:${scenarioConfig.id}`,
+                  previousValue: 'simulator_active',
+                  newValue: `promoted_to_award (fingerprint=${currentFingerprint})`,
+                  reasonOrComment: `Promoted scenario "${scenarioConfig.name}" to Award Recommendations.`,
+                });
                 showToast(
                   `Promoted "${scenarioConfig.name}" to VP Award Recommendation package.`,
                   'success'
@@ -1150,13 +2015,27 @@ export default function App() {
               responses={responses}
               exceptions={exceptions}
               scenarioConfig={scenarioConfig}
+              governanceSettings={governanceSettings}
+              approvalStages={approvalStages}
+              activeRole={activeRole}
+              currentFingerprint={currentFingerprint}
               awardApprovedByBuyer={awardApprovedByBuyer}
+              onSignoffApprovalStage={handleSignoffApprovalStage}
+              onChangeActiveRole={(role) => {
+                const oldRole = activeRole;
+                setActiveRole(role);
+                recordAuditEvent({
+                  category: 'GOVERNANCE_SETTINGS',
+                  actionTitle: 'Switched Development/Testing Role Context',
+                  targetEntity: 'DevRoleSimulator',
+                  previousValue: oldRole,
+                  newValue: role,
+                  reasonOrComment: `Switched development/testing role context from ${oldRole} to ${role}.`,
+                  roleOverride: role,
+                });
+              }}
               onApproveAwardByBuyer={() => {
                 setAwardApprovedByBuyer(true);
-                showToast(
-                  'VP Award Recommendation formally approved by buyer for ERP Purchase Order preparation.',
-                  'success'
-                );
               }}
               onOpenCellEvidence={(itemId, vendorId) =>
                 setEvidenceTarget({ itemId, vendorId })
@@ -1179,16 +2058,106 @@ export default function App() {
             />
           )}
 
+          {activeWorkspace === 'procurement-sandbox' && (
+            <ProcurementSandboxView
+              scenarios={sandboxScenarios}
+              activeScenarioId={activeSandboxScenarioId}
+              environmentScope={environmentScope}
+              simulatedOrgId={simulatedOrgId}
+              liveDataset={{
+                lineItems,
+                vendors,
+                quoteCells,
+                exceptions,
+                conversionRules,
+                questions,
+                responses,
+                commercialTerms,
+                governanceSettings,
+                defaultScenarioConfig: scenarioConfig,
+                adversarialPayloads,
+              }}
+              onActivateScenario={handleActivateSandboxScenario}
+              onGenerateCustomScenario={handleGenerateCustomSandboxScenario}
+              onResetActiveScenario={handleResetActiveSandboxScenario}
+              onChangeEnvironmentScope={(scope) => {
+                setEnvironmentScope(scope);
+                showToast(
+                  `Switched local development isolation scope to "${scope}".`,
+                  'info'
+                );
+              }}
+              onChangeSimulatedOrgId={(orgId) => {
+                setSimulatedOrgId(orgId);
+                showToast(
+                  `Switched simulated organisation header to "${orgId}".`,
+                  'info'
+                );
+              }}
+              onNavigate={handleNavigate}
+            />
+          )}
+
+          {activeWorkspace === 'ai-intelligence-lab' && (
+            <AiIntelligenceLabView
+              activeOrgId={simulatedOrgId}
+              activeEnvironmentScope={environmentScope}
+              vendors={vendors}
+              lineItems={lineItems}
+              quoteCells={quoteCells}
+              questions={questions}
+              responses={responses}
+              exceptions={exceptions}
+              commercialTerms={commercialTerms}
+              governanceSettings={governanceSettings}
+              scenarioConfig={scenarioConfig}
+              adversarialPayloads={adversarialPayloads}
+              onRecordAuditEvent={(params) =>
+                recordAuditEvent({
+                  category: 'RAG_EVALUATION',
+                  ...params,
+                })
+              }
+            />
+          )}
+
           {activeWorkspace === 'settings' && (
             <SettingsView
               scenarioConfig={scenarioConfig}
-              onChangeScenarioConfig={setScenarioConfig}
+              governanceSettings={governanceSettings}
+              activeRole={activeRole}
+              auditLogCount={auditLog.length}
+              onChangeScenarioConfig={handleUpdateScenarioConfig}
+              onUpdateGovernanceSettings={handleUpdateGovernanceSettings}
+              onChangeActiveRole={(role) => {
+                const oldRole = activeRole;
+                setActiveRole(role);
+                recordAuditEvent({
+                  category: 'GOVERNANCE_SETTINGS',
+                  actionTitle: 'Switched Development/Testing Role Context',
+                  targetEntity: 'DevRoleSimulator',
+                  previousValue: oldRole,
+                  newValue: role,
+                  reasonOrComment: `Switched development/testing role context from ${oldRole} to ${role}.`,
+                  roleOverride: role,
+                });
+              }}
+              onOpenAuditLogModal={() => setShowAuditModal(true)}
               onResetToUnextractedDemoState={() => {
                 setVendors(INITIAL_VENDORS);
                 setQuoteCells(INITIAL_QUOTE_CELLS);
                 setExceptions(INITIAL_EXCEPTIONS);
                 setConversionRules(INITIAL_CONVERSION_RULES);
+                setApprovalStages(INITIAL_APPROVAL_STAGES);
                 setAwardApprovedByBuyer(false);
+                recordAuditEvent({
+                  category: 'DEMO_RESET',
+                  actionTitle: 'Reset Demo State to Unextracted Seed',
+                  targetEntity: 'DemoWorkspace:All',
+                  previousValue: 'extracted/modified',
+                  newValue: 'initial_unextracted_seed',
+                  reasonOrComment: 'Reset vendor submissions and approvals to initial unextracted demo state.',
+                });
                 showToast(
                   'Reset all 5 vendor submissions to initial Unextracted demo state.',
                   'info'
@@ -1211,11 +2180,124 @@ export default function App() {
         conversionRule={drawerRule}
         isVendorQualityQualified={drawerVendorQual}
         onVerifyCell={handleVerifyCell}
+        onRestoreCellFormula={handleRestoreCellFormula}
         onRequestClarification={(vendorId, itemId, note) => {
           handleRequestVendorClarification(vendorId, `[${itemId}] ${note}`);
           setEvidenceTarget(null);
         }}
       />
+
+      {/* Temporary In-Memory Audit Event Log Modal */}
+      {showAuditModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+          <div className="bg-white rounded-lg border border-slate-200 max-w-4xl w-full p-5 space-y-4 shadow-xl">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-sm font-semibold text-[#18181B]">
+                    Structured Governance Audit Event Log ({auditLog.length} Events)
+                  </h3>
+                  <span className="px-2 py-0.5 text-[10px] font-mono font-medium bg-amber-50 text-amber-800 border border-amber-200 rounded">
+                    Storage: Temporary In-Memory Session Log (Not Immutable DB)
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Captures every RFQ edit, vendor invite, extraction, manual rate override, compensating formula restoration, scenario change, and approval sign-off/invalidation.
+                </p>
+              </div>
+              <button
+                onClick={() => setShowAuditModal(false)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="max-h-[60vh] overflow-y-auto border border-slate-200/80 rounded-md">
+              {auditLog.length === 0 ? (
+                <div className="p-8 text-center text-xs text-slate-400">
+                  No domain mutations recorded in this session yet. Perform any extraction, edit, override, or approval to inspect structured audit records.
+                </div>
+              ) : (
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-[11px] font-medium text-slate-500">
+                    <tr>
+                      <th className="py-2 px-3">Event ID & Timestamp</th>
+                      <th className="py-2 px-3">Actor & Role</th>
+                      <th className="py-2 px-3">Category & Target</th>
+                      <th className="py-2 px-3">Previous &rarr; New Value</th>
+                      <th className="py-2 px-3">Reason / Comment</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200/70">
+                    {auditLog.map((entry) => (
+                      <tr
+                        key={entry.id}
+                        className={
+                          entry.isCompensatingEvent
+                            ? 'bg-[#6161F5]/[0.05]'
+                            : entry.category === 'APPROVAL_INVALIDATION'
+                            ? 'bg-amber-50/60'
+                            : 'hover:bg-slate-50/80'
+                        }
+                      >
+                        <td className="py-2.5 px-3 align-top font-mono text-[11px]">
+                          <div className="font-semibold text-[#18181B]">{entry.id}</div>
+                          <div className="text-slate-400">
+                            {entry.timestamp.replace('T', ' ').slice(0, 19)}
+                          </div>
+                          {entry.isCompensatingEvent && (
+                            <span className="inline-block mt-1 px-1.5 py-0.2 text-[10px] bg-[#6161F5]/15 text-[#6161F5] rounded font-sans font-medium">
+                              Compensating Event
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 align-top">
+                          <div className="font-medium text-slate-900">{entry.actorIdentity}</div>
+                          <div className="font-mono text-[10px] text-slate-500">
+                            role={entry.roleContext} · {entry.storageType}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 align-top">
+                          <div className="font-mono font-semibold text-[11px] text-[#6161F5]">
+                            {entry.category}
+                          </div>
+                          <div className="text-[11px] font-medium text-slate-800">
+                            {entry.actionTitle}
+                          </div>
+                          <div className="font-mono text-[10px] text-slate-500">
+                            {entry.targetEntity}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 align-top font-mono text-[11px] max-w-[240px]">
+                          <div className="text-slate-400 truncate" title={entry.previousValue}>
+                            Prev: {entry.previousValue}
+                          </div>
+                          <div className="text-slate-800 truncate" title={entry.newValue}>
+                            New: {entry.newValue}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 align-top text-slate-600 max-w-[260px]">
+                          {entry.reasonOrComment}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                onClick={() => setShowAuditModal(false)}
+                className="px-4 py-1.5 text-xs font-medium bg-[#18181B] text-white rounded-md cursor-pointer"
+              >
+                Close Audit Log
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Help & Product Walkthrough Modal */}
       {showHelpModal && (
