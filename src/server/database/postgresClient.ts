@@ -154,7 +154,18 @@ export async function executeTenantScopedTransaction<T>(
 ): Promise<T> {
   const appRole = validateNonSuperuserAppRole(options.appRole);
   const authUserId = deriveDeterministicAuthUserId(ctx, options.authUserId);
-  const client = await pool.connect();
+  let client: IPostgresPoolClient;
+  try {
+    client = await pool.connect();
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : 'Unable to acquire database connection';
+    const sanitizedMsg = rawMsg.replace(/postgres(?:ql)?:\/\/[^\s"']+/gi, 'postgresql://[REDACTED]');
+    throw new ApiError(
+      503,
+      'DATABASE_CONNECTION_FAILED',
+      `Database connection could not be established (${sanitizedMsg}).`
+    );
+  }
   let committed = false;
 
   try {
@@ -185,15 +196,24 @@ export async function executeTenantScopedTransaction<T>(
       );
     }
 
+    const jwtClaimsJson = JSON.stringify({
+      sub: authUserId,
+      role: 'authenticated',
+      org_id: ctx.orgId,
+      procureiq_role: ctx.actorRole,
+    });
+
     await client.query(
       `SELECT
          set_config('request.jwt.claim.sub', $1, true),
-         set_config('procureiq.org_id', $2, true),
-         set_config('procureiq.user_role', $3, true),
-         set_config('procureiq.environment_scope', $4, true),
-         set_config('procureiq.actor_identity', $5, true)`,
+         set_config('request.jwt.claims', $2, true),
+         set_config('procureiq.org_id', $3, true),
+         set_config('procureiq.user_role', $4, true),
+         set_config('procureiq.environment_scope', $5, true),
+         set_config('procureiq.actor_identity', $6, true)`,
       [
         authUserId,
+        jwtClaimsJson,
         ctx.orgId,
         ctx.actorRole,
         ctx.environmentScope,

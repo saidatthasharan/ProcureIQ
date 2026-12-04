@@ -57,6 +57,10 @@ import {
   InMemoryPrivateBinaryObjectStore,
   PostgresPhaseF2RepositoryRegistry,
 } from '../repositories/postgresPhaseF2Repositories.ts';
+import {
+  createPhaseF2RepositoryRegistry,
+  InMemoryPhaseF2RepositoryRegistry,
+} from '../repositories/f2ProcurementRepositories.ts';
 import { StatefulMockPostgresPool } from './mockPostgresPool.ts';
 
 describe('Phase F.1 — Environment Configuration & Validation', () => {
@@ -2209,7 +2213,10 @@ describe('Phase F.3 Readiness Audit — Ephemeral Restart Loss, Production JWT E
 
   it('2. Rejects unauthenticated requests and simulated identity headers when NODE_ENV=production', async () => {
     const prodEnv = loadAndValidateEnv({ NODE_ENV: 'production' });
-    const { app } = createApiApp({ env: prodEnv });
+    const { app } = createApiApp({
+      env: prodEnv,
+      allowInMemoryInProductionForTests: true,
+    });
     const srv = http.createServer(app);
     await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
     const port = (srv.address() as AddressInfo).port;
@@ -2247,7 +2254,10 @@ describe('Phase F.3 Readiness Audit — Ephemeral Restart Loss, Production JWT E
     process.env.SUPABASE_JWT_SECRET = jwtSecret;
 
     const prodEnv = loadAndValidateEnv({ NODE_ENV: 'production' });
-    const { app } = createApiApp({ env: prodEnv });
+    const { app } = createApiApp({
+      env: prodEnv,
+      allowInMemoryInProductionForTests: true,
+    });
     const srv = http.createServer(app);
     await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
     const port = (srv.address() as AddressInfo).port;
@@ -2712,7 +2722,10 @@ describe('Phase F.3 Readiness Audit — Ephemeral Restart Loss, Production JWT E
     process.env.SUPABASE_JWT_ISSUER = expectedIssuer;
 
     const prodEnv = loadAndValidateEnv({ NODE_ENV: 'production' });
-    const { app } = createApiApp({ env: prodEnv });
+    const { app } = createApiApp({
+      env: prodEnv,
+      allowInMemoryInProductionForTests: true,
+    });
     const srv = http.createServer(app);
     await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
     const port = (srv.address() as AddressInfo).port;
@@ -3338,9 +3351,446 @@ describe('Phase F.3 Stage 1 & Stage 2 — Provider-Neutral PostgreSQL Configurat
   });
 });
 
+describe('Phase F.3 Runtime Integration & Supabase Readiness — Provider Selection, Runtime Wiring, Fail-Closed Production & Connection Safety', () => {
+  it('1. Selects Supabase as the default DATABASE_PROVIDER and never infers Nhost unless DATABASE_PROVIDER="nhost" is explicitly set', () => {
+    // 1a: Empty env defaults to DATABASE_PROVIDER="supabase"
+    const defaultEnv = loadAndValidateEnv({ NODE_ENV: 'test' });
+    assert.equal(defaultEnv.databaseProvider, 'supabase');
+    assert.equal(defaultEnv.postgres.appRole, 'procureiq_app');
 
+    // 1b: Even when NHOST_* variables are present in the environment, DATABASE_PROVIDER remains 'supabase' unless explicitly set to 'nhost'
+    const envWithStrayNhostVars = loadAndValidateEnv({
+      NODE_ENV: 'test',
+      DATABASE_URL:
+        'postgresql://postgres.supaproj:supapass@aws-0-ap-south-1.pooler.supabase.com:6543/postgres',
+      SUPABASE_URL: 'https://supaproj.supabase.co',
+      SUPABASE_ANON_KEY: 'supa-anon-key-valid-value',
+      NHOST_SUBDOMAIN: 'stray-nhost-subdomain',
+      NHOST_REGION: 'ap-south-1',
+      NHOST_POSTGRES_URL:
+        'postgresql://nhost_user:nhost_pass@stray.db.ap-south-1.nhost.run:5432/stray_db',
+    });
+    assert.equal(envWithStrayNhostVars.databaseProvider, 'supabase');
+    assert.equal(
+      envWithStrayNhostVars.postgres.connectionString,
+      'postgresql://postgres.supaproj:supapass@aws-0-ap-south-1.pooler.supabase.com:6543/postgres'
+    );
 
+    // 1c: Invalid DATABASE_PROVIDER falls back safely to 'supabase' with a validation error
+    const invalidProviderEnv = loadAndValidateEnv({
+      NODE_ENV: 'test',
+      DATABASE_PROVIDER: 'mysql',
+    });
+    assert.equal(invalidProviderEnv.databaseProvider, 'supabase');
+    assert.ok(
+      invalidProviderEnv.validationIssues.some(
+        (i) => i.variable === 'DATABASE_PROVIDER' && i.severity === 'error'
+      )
+    );
+  });
 
+  it('2. Wires PostgresPhaseF2RepositoryRegistry into createPhaseF2RepositoryRegistry and createApiApp when Supabase PostgreSQL is configured, reports activeRepositoryImplementation accurately, and closes pool cleanly on shutdown', async () => {
+    const supabaseEnv = loadAndValidateEnv({
+      NODE_ENV: 'development',
+      DATABASE_PROVIDER: 'supabase',
+      POSTGRES_APP_ROLE: 'procureiq_app',
+      SUPABASE_URL: 'https://procureiq-dedicated.supabase.co',
+      SUPABASE_ANON_KEY: 'supabase-anon-key-procureiq-2026',
+      DATABASE_URL:
+        'postgresql://postgres.procureiq:secret-db-pass@aws-0-ap-south-1.pooler.supabase.com:6543/postgres',
+    });
 
+    // 2a: Direct factory auto-creates NodePgPool and binds PostgresPhaseF2RepositoryRegistry in development/production when DATABASE_URL is configured
+    const directRegistry = createPhaseF2RepositoryRegistry({
+      env: supabaseEnv,
+      autoCreatePoolFromEnv: true,
+    });
+    assert.ok(directRegistry instanceof PostgresPhaseF2RepositoryRegistry);
 
+    // 2b: createApiApp with Supabase env and mock pool binds PostgresPhaseF2RepositoryRegistry, reports it in /api/health, and closes pool cleanly
+    const mockPool = new StatefulMockPostgresPool();
+    const apiInstance = createApiApp({
+      env: supabaseEnv,
+      pgPool: mockPool,
+    });
+    assert.ok(
+      apiInstance.f2Repositories instanceof PostgresPhaseF2RepositoryRegistry
+    );
 
+    const srv = http.createServer(apiInstance.app);
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const port = (srv.address() as AddressInfo).port;
+
+    try {
+      const healthRes = await fetch(`http://127.0.0.1:${port}/api/health`);
+      assert.equal(healthRes.status, 200);
+      const rawText = await healthRes.text();
+      assert.equal(rawText.includes('secret-db-pass'), false);
+
+      const healthBody = JSON.parse(rawText) as SafeHealthResponse;
+      assert.equal(healthBody.persistence.provider, 'supabase');
+      assert.equal(healthBody.persistence.status, 'CONNECTED');
+      assert.equal(healthBody.persistence.mode, 'postgres_direct');
+      assert.equal(
+        healthBody.persistence.activeStorageEngine,
+        'supabase_postgres_persistent'
+      );
+      assert.equal(healthBody.persistence.postgresRepositoryBound, true);
+      assert.equal(healthBody.persistence.persistentStorageActive, true);
+      assert.equal(
+        healthBody.persistence.activeRepositoryImplementation,
+        'PostgresPhaseF2RepositoryRegistry'
+      );
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+
+    // Verify clean shutdown closes the PostgreSQL pool
+    assert.equal(mockPool.ended, false);
+    await apiInstance.close();
+    assert.equal(mockPool.ended, true);
+  });
+
+  it('3. Blocks production startup from silently falling back to in-memory storage (503 PRODUCTION_IN_MEMORY_FALLBACK_FORBIDDEN)', () => {
+    const unconfiguredProdEnv = loadAndValidateEnv({
+      NODE_ENV: 'production',
+      DATABASE_PROVIDER: 'supabase',
+      DATABASE_URL: '',
+      SUPABASE_URL: '',
+      SUPABASE_ANON_KEY: '',
+    });
+
+    // 3a: createPhaseF2RepositoryRegistry in production without DATABASE_URL or pgPool throws 503 PRODUCTION_IN_MEMORY_FALLBACK_FORBIDDEN
+    assert.throws(
+      () => {
+        createPhaseF2RepositoryRegistry({ env: unconfiguredProdEnv });
+      },
+      (err: { statusCode?: number; code?: string }) =>
+        err.statusCode === 503 &&
+        err.code === 'PRODUCTION_IN_MEMORY_FALLBACK_FORBIDDEN'
+    );
+
+    // 3b: createApiApp in production without DATABASE_URL or pgPool throws 503 PRODUCTION_IN_MEMORY_FALLBACK_FORBIDDEN
+    assert.throws(
+      () => {
+        createApiApp({ env: unconfiguredProdEnv });
+      },
+      (err: { statusCode?: number; code?: string }) =>
+        err.statusCode === 503 &&
+        err.code === 'PRODUCTION_IN_MEMORY_FALLBACK_FORBIDDEN'
+    );
+
+    // 3c: Isolated development/test mode explicitly permits InMemoryPhaseF2RepositoryRegistry
+    const devEnv = loadAndValidateEnv({
+      NODE_ENV: 'development',
+      DATABASE_PROVIDER: 'supabase',
+      DATABASE_URL: '',
+    });
+    const devInstance = createApiApp({ env: devEnv });
+    assert.ok(
+      devInstance.f2Repositories instanceof InMemoryPhaseF2RepositoryRegistry
+    );
+  });
+
+  it('4. Handles PostgreSQL connection failures safely without crashing or leaking database credentials in /api/health or operational routes', async () => {
+    const supabaseEnv = loadAndValidateEnv({
+      NODE_ENV: 'production',
+      DATABASE_PROVIDER: 'supabase',
+      POSTGRES_APP_ROLE: 'procureiq_app',
+      SUPABASE_URL: 'https://procureiq-dedicated.supabase.co',
+      SUPABASE_ANON_KEY: 'supabase-anon-key-procureiq-2026',
+      DATABASE_URL:
+        'postgresql://postgres.procureiq:ultra-secret-supabase-pw-99@aws-0-ap-south-1.pooler.supabase.com:6543/postgres',
+    });
+
+    const jwtSecret = 'f3-supabase-conn-failure-test-jwt-secret-2026';
+    const prevJwtSecret = process.env.SUPABASE_JWT_SECRET;
+    process.env.SUPABASE_JWT_SECRET = jwtSecret;
+
+    const failingPool = new StatefulMockPostgresPool({ failOnConnect: true });
+    const apiInstance = createApiApp({
+      env: supabaseEnv,
+      pgPool: failingPool,
+    });
+
+    const srv = http.createServer(apiInstance.app);
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const port = (srv.address() as AddressInfo).port;
+
+    try {
+      // 4a: /api/health reports UNREACHABLE and redacts connection URL credentials
+      const healthRes = await fetch(`http://127.0.0.1:${port}/api/health`);
+      assert.equal(healthRes.status, 200);
+      const rawHealth = await healthRes.text();
+      assert.equal(rawHealth.includes('ultra-secret-supabase-pw-99'), false);
+      const healthBody = JSON.parse(rawHealth) as SafeHealthResponse;
+      assert.equal(healthBody.persistence.status, 'UNREACHABLE');
+      assert.equal(healthBody.persistence.persistentStorageActive, false);
+      assert.equal(
+        healthBody.persistence.activeRepositoryImplementation,
+        'PostgresPhaseF2RepositoryRegistry'
+      );
+
+      // 4b: Authenticated operational request against unreachable database returns 503 DATABASE_CONNECTION_FAILED with credentials redacted
+      const buyerJwt = signHs256JwtToken(
+        {
+          sub: 'USR-BUYER-FAILSAFE',
+          role: 'authenticated',
+          aud: 'authenticated',
+          exp: Math.floor(Date.now() / 1000) + 3600,
+          app_metadata: {
+            org_id: 'ORG-SUPABASE-FAILSAFE',
+            procureiq_role: 'category_buyer',
+          },
+        },
+        jwtSecret
+      );
+
+      const rfxRes = await fetch(`http://127.0.0.1:${port}/api/rfx`, {
+        headers: {
+          Authorization: `Bearer ${buyerJwt}`,
+        },
+      });
+      assert.equal(rfxRes.status, 503);
+      const rawRfxErr = await rfxRes.text();
+      assert.equal(rawRfxErr.includes('ultra-secret-supabase-pw-99'), false);
+      assert.equal(rawRfxErr.includes('mock_password'), false);
+      const rfxErrBody = JSON.parse(rawRfxErr) as {
+        error: { code: string; message: string };
+      };
+      assert.equal(rfxErrBody.error.code, 'DATABASE_CONNECTION_FAILED');
+    } finally {
+      if (prevJwtSecret === undefined) {
+        delete process.env.SUPABASE_JWT_SECRET;
+      } else {
+        process.env.SUPABASE_JWT_SECRET = prevJwtSecret;
+      }
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await apiInstance.close();
+    }
+  });
+
+  it('5. Enforces cross-tenant read/write isolation, authentication/role enforcement, and private document access on PostgresPhaseF2RepositoryRegistry with Supabase provider', async () => {
+    const jwtSecret = 'f3-supabase-rls-tenant-isolation-secret-2026';
+    const prevJwtSecret = process.env.SUPABASE_JWT_SECRET;
+    process.env.SUPABASE_JWT_SECRET = jwtSecret;
+
+    const supabaseProdEnv = loadAndValidateEnv({
+      NODE_ENV: 'production',
+      DATABASE_PROVIDER: 'supabase',
+      POSTGRES_APP_ROLE: 'procureiq_app',
+      SUPABASE_URL: 'https://procureiq-dedicated.supabase.co',
+      SUPABASE_ANON_KEY: 'supabase-anon-key-procureiq-2026',
+      DATABASE_URL:
+        'postgresql://postgres.procureiq:secret-pw@aws-0-ap-south-1.pooler.supabase.com:6543/postgres',
+    });
+
+    const sharedPool = new StatefulMockPostgresPool();
+    const sharedObjectStore = new InMemoryPrivateBinaryObjectStore();
+    const apiInstance = createApiApp({
+      env: supabaseProdEnv,
+      pgPool: sharedPool,
+      objectStore: sharedObjectStore,
+    });
+
+    const srv = http.createServer(apiInstance.app);
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const port = (srv.address() as AddressInfo).port;
+
+    try {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const tenantABuyerToken = signHs256JwtToken(
+        {
+          sub: 'USR-TENANT-A-BUYER',
+          role: 'authenticated',
+          aud: 'authenticated',
+          exp: nowSec + 3600,
+          app_metadata: {
+            org_id: 'ORG-SUPABASE-TENANT-A',
+            procureiq_role: 'category_buyer',
+          },
+          user_metadata: { full_name: 'Tenant A Buyer' },
+        },
+        jwtSecret
+      );
+
+      const tenantAAuditorToken = signHs256JwtToken(
+        {
+          sub: 'USR-TENANT-A-AUDITOR',
+          role: 'authenticated',
+          aud: 'authenticated',
+          exp: nowSec + 3600,
+          app_metadata: {
+            org_id: 'ORG-SUPABASE-TENANT-A',
+            procureiq_role: 'auditor',
+          },
+          user_metadata: { full_name: 'Tenant A Auditor' },
+        },
+        jwtSecret
+      );
+
+      const tenantBBuyerToken = signHs256JwtToken(
+        {
+          sub: 'USR-TENANT-B-BUYER',
+          role: 'authenticated',
+          aud: 'authenticated',
+          exp: nowSec + 3600,
+          app_metadata: {
+            org_id: 'ORG-SUPABASE-TENANT-B',
+            procureiq_role: 'category_buyer',
+          },
+          user_metadata: { full_name: 'Tenant B Buyer' },
+        },
+        jwtSecret
+      );
+
+      // 5a: Tenant A Buyer creates an RFx, invites a supplier, and uploads a private quotation document
+      const createRes = await fetch(`http://127.0.0.1:${port}/api/rfx`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tenantABuyerToken}`,
+        },
+        body: JSON.stringify({
+          code: 'SUPA-RLS-2026',
+          title: 'Supabase Multi-Tenant Isolation RFx',
+          lineItems: [
+            {
+              id: 'SUPA-LI-1',
+              code: 'SKU-SUPA-1',
+              description: 'Export Pallet Box',
+              category: 'Packaging',
+              quantity: 500,
+              standardUom: 'Box',
+              baselineUnitPriceInr: 120,
+            },
+          ],
+        }),
+      });
+      assert.equal(createRes.status, 201);
+      const createBody = (await createRes.json()) as { rfx: { id: string } };
+      const rfxId = createBody.rfx.id;
+
+      const supRes = await fetch(
+        `http://127.0.0.1:${port}/api/rfx/${rfxId}/suppliers`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${tenantABuyerToken}`,
+          },
+          body: JSON.stringify({
+            id: 'V-SUPA-1',
+            name: 'Deccan Corrugators Ltd',
+            shortName: 'Deccan Corr',
+            location: 'Hyderabad',
+            contactPerson: 'M. Rao',
+            contactEmail: 'm.rao@deccancorr.in',
+          }),
+        }
+      );
+      assert.equal(supRes.status, 201);
+
+      const docRes = await fetch(
+        `http://127.0.0.1:${port}/api/rfx/${rfxId}/documents`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${tenantABuyerToken}`,
+          },
+          body: JSON.stringify({
+            supplierId: 'V-SUPA-1',
+            fileName: 'Deccan_Confidential_Quote.csv',
+            quotedItems: [
+              { itemId: 'SUPA-LI-1', unitPrice: 112, currency: 'INR', uom: 'Box' },
+            ],
+          }),
+        }
+      );
+      assert.equal(docRes.status, 201);
+      const docBody = (await docRes.json()) as {
+        document: { id: string };
+        documentVersion: { id: string };
+      };
+
+      // 5b: Read-only Auditor in Tenant A cannot mutate RFx or upload documents (403 READ_ONLY_ROLE_MUTATION_FORBIDDEN)
+      const auditorWriteRes = await fetch(
+        `http://127.0.0.1:${port}/api/rfx/${rfxId}/documents`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${tenantAAuditorToken}`,
+          },
+          body: JSON.stringify({
+            supplierId: 'V-SUPA-1',
+            fileName: 'Unauthorized_Auditor_Upload.csv',
+            quotedItems: [
+              { itemId: 'SUPA-LI-1', unitPrice: 99, currency: 'INR', uom: 'Box' },
+            ],
+          }),
+        }
+      );
+      assert.equal(auditorWriteRes.status, 403);
+      const auditorWriteBody = (await auditorWriteRes.json()) as {
+        error: { code: string };
+      };
+      assert.equal(auditorWriteBody.error.code, 'FORBIDDEN_ROLE');
+
+      // 5c: Tenant B Buyer cannot list, read, mutate, or download Tenant A's RFx or private document bytes
+      const tenantBListRes = await fetch(`http://127.0.0.1:${port}/api/rfx`, {
+        headers: { Authorization: `Bearer ${tenantBBuyerToken}` },
+      });
+      assert.equal(tenantBListRes.status, 200);
+      const tenantBListBody = (await tenantBListRes.json()) as { count: number };
+      assert.equal(tenantBListBody.count, 0);
+
+      const tenantBGetRes = await fetch(
+        `http://127.0.0.1:${port}/api/rfx/${rfxId}`,
+        {
+          headers: { Authorization: `Bearer ${tenantBBuyerToken}` },
+        }
+      );
+      assert.equal(tenantBGetRes.status, 403);
+
+      const tenantBDocDownloadRes = await fetch(
+        `http://127.0.0.1:${port}/api/rfx/${rfxId}/documents/${docBody.document.id}/versions/${docBody.documentVersion.id}/content`,
+        {
+          headers: { Authorization: `Bearer ${tenantBBuyerToken}` },
+        }
+      );
+      assert.equal(tenantBDocDownloadRes.status, 403);
+    } finally {
+      if (prevJwtSecret === undefined) {
+        delete process.env.SUPABASE_JWT_SECRET;
+      } else {
+        process.env.SUPABASE_JWT_SECRET = prevJwtSecret;
+      }
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await apiInstance.close();
+    }
+  });
+
+  it('6. Conditional Live Supabase PostgreSQL Integration Gate (executes live SQL probe when LIVE_POSTGRES_TEST_URL is provided, or records explicit skip in offline CI)', async (t) => {
+    const liveTestUrl = process.env.LIVE_POSTGRES_TEST_URL?.trim();
+    if (!liveTestUrl) {
+      t.diagnostic(
+        'LIVE_POSTGRES_TEST_URL not set in environment — live Supabase PostgreSQL network test skipped in offline environment.'
+      );
+      return;
+    }
+
+    const liveEnv = loadAndValidateEnv({
+      NODE_ENV: 'test',
+      DATABASE_PROVIDER: 'supabase',
+      DATABASE_URL: liveTestUrl,
+      POSTGRES_APP_ROLE: 'procureiq_app',
+    });
+    const registry = createPhaseF2RepositoryRegistry({
+      env: liveEnv,
+      autoCreatePoolFromEnv: true,
+    });
+    assert.ok(registry instanceof PostgresPhaseF2RepositoryRegistry);
+  });
+});

@@ -7,8 +7,47 @@
 BEGIN;
 
 -- ----------------------------------------------------------------------------
--- 1. Security-Definer Tenant & Role Resolution Functions
+-- 1. Dedicated Non-Superuser Application Role & Security-Definer Helpers
 -- ----------------------------------------------------------------------------
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'procureiq_app') THEN
+    CREATE ROLE procureiq_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+  END IF;
+  EXECUTE format('GRANT procureiq_app TO %I', current_user);
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'postgres') THEN
+    GRANT procureiq_app TO postgres;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticator') THEN
+    GRANT procureiq_app TO authenticator;
+  END IF;
+END $$;
+
+CREATE OR REPLACE FUNCTION public.current_auth_user_id()
+RETURNS UUID
+LANGUAGE plpgsql
+SECURITY DEFINER
+STABLE
+SET search_path = public
+AS $$
+DECLARE
+  raw_sub TEXT;
+  raw_claims TEXT;
+BEGIN
+  raw_sub := NULLIF(current_setting('request.jwt.claim.sub', true), '');
+  IF raw_sub IS NOT NULL THEN
+    RETURN raw_sub::UUID;
+  END IF;
+  raw_claims := NULLIF(current_setting('request.jwt.claims', true), '');
+  IF raw_claims IS NOT NULL THEN
+    RETURN NULLIF(raw_claims::jsonb ->> 'sub', '')::UUID;
+  END IF;
+  RETURN NULL;
+EXCEPTION WHEN OTHERS THEN
+  RETURN NULL;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION public.current_user_org_ids()
 RETURNS SETOF TEXT
 LANGUAGE sql
@@ -19,7 +58,7 @@ AS $$
   SELECT om.org_id
   FROM public.organisation_memberships om
   JOIN public.users u ON u.id = om.user_id
-  WHERE u.auth_user_id = auth.uid()
+  WHERE u.auth_user_id = public.current_auth_user_id()
     AND u.is_active = TRUE;
 $$;
 
@@ -37,24 +76,35 @@ AS $$
     SELECT 1
     FROM public.organisation_memberships om
     JOIN public.users u ON u.id = om.user_id
-      WHERE u.auth_user_id = auth.uid()
+      WHERE u.auth_user_id = public.current_auth_user_id()
       AND u.is_active = TRUE
       AND om.org_id = target_org_id
       AND om.role = ANY(allowed_roles)
   );
 $$;
 
--- Harden SECURITY DEFINER functions: revoke PUBLIC execution and grant only to authenticated/service_role
+-- Harden SECURITY DEFINER functions & least-privilege grants for procureiq_app
+REVOKE ALL ON FUNCTION public.current_auth_user_id() FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.current_user_org_ids() FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.user_has_org_role(TEXT, public.procurement_role[]) FROM PUBLIC;
+
+GRANT USAGE ON SCHEMA public TO procureiq_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO procureiq_app;
+REVOKE UPDATE, DELETE ON public.audit_events FROM procureiq_app;
+REVOKE UPDATE, DELETE ON public.supplier_document_versions FROM procureiq_app;
+GRANT EXECUTE ON FUNCTION public.current_auth_user_id() TO procureiq_app;
+GRANT EXECUTE ON FUNCTION public.current_user_org_ids() TO procureiq_app;
+GRANT EXECUTE ON FUNCTION public.user_has_org_role(TEXT, public.procurement_role[]) TO procureiq_app;
 
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+    GRANT EXECUTE ON FUNCTION public.current_auth_user_id() TO authenticated;
     GRANT EXECUTE ON FUNCTION public.current_user_org_ids() TO authenticated;
     GRANT EXECUTE ON FUNCTION public.user_has_org_role(TEXT, public.procurement_role[]) TO authenticated;
   END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    GRANT EXECUTE ON FUNCTION public.current_auth_user_id() TO service_role;
     GRANT EXECUTE ON FUNCTION public.current_user_org_ids() TO service_role;
     GRANT EXECUTE ON FUNCTION public.user_has_org_role(TEXT, public.procurement_role[]) TO service_role;
   END IF;
@@ -145,9 +195,18 @@ ALTER TABLE public.audit_events FORCE ROW LEVEL SECURITY;
 -- 3. Tenant-Scoped SELECT & Role-Gated Mutation Policies
 -- ----------------------------------------------------------------------------
 
--- Organisations: members can read their own organisation; procurement_head can update org metadata
+-- Organisations: members can read their own organisation; verified transaction context can bootstrap org; procurement_head or active member can update org metadata
 CREATE POLICY p_organisations_select ON public.organisations
-  FOR SELECT USING (id IN (SELECT public.current_user_org_ids()));
+  FOR SELECT USING (
+    id IN (SELECT public.current_user_org_ids())
+    OR id = NULLIF(current_setting('procureiq.org_id', true), '')
+  );
+
+CREATE POLICY p_organisations_insert ON public.organisations
+  FOR INSERT WITH CHECK (
+    public.current_auth_user_id() IS NOT NULL
+    AND id = NULLIF(current_setting('procureiq.org_id', true), '')
+  );
 
 CREATE POLICY p_organisations_update ON public.organisations
   FOR UPDATE USING (
@@ -155,15 +214,23 @@ CREATE POLICY p_organisations_update ON public.organisations
       id,
       ARRAY['procurement_head']::public.procurement_role[]
     )
+    OR (
+      public.current_auth_user_id() IS NOT NULL
+      AND id = NULLIF(current_setting('procureiq.org_id', true), '')
+    )
   )
   WITH CHECK (
     public.user_has_org_role(
       id,
       ARRAY['procurement_head']::public.procurement_role[]
     )
+    OR (
+      public.current_auth_user_id() IS NOT NULL
+      AND id = NULLIF(current_setting('procureiq.org_id', true), '')
+    )
   );
 
--- Organisation memberships: members can read memberships in their org; procurement_head can manage memberships
+-- Organisation memberships: members can read memberships in their org; procurement_head can manage memberships, or verified user can bootstrap their own verified session membership
 CREATE POLICY p_org_memberships_select ON public.organisation_memberships
   FOR SELECT USING (org_id IN (SELECT public.current_user_org_ids()));
 
@@ -173,18 +240,28 @@ CREATE POLICY p_org_memberships_mutate ON public.organisation_memberships
       org_id,
       ARRAY['procurement_head']::public.procurement_role[]
     )
+    OR (
+      user_id = public.current_auth_user_id()
+      AND org_id = NULLIF(current_setting('procureiq.org_id', true), '')
+      AND role::text = NULLIF(current_setting('procureiq.user_role', true), '')
+    )
   )
   WITH CHECK (
     public.user_has_org_role(
       org_id,
       ARRAY['procurement_head']::public.procurement_role[]
     )
+    OR (
+      user_id = public.current_auth_user_id()
+      AND org_id = NULLIF(current_setting('procureiq.org_id', true), '')
+      AND role::text = NULLIF(current_setting('procureiq.user_role', true), '')
+    )
   );
 
 -- Users: users can read their own profile or co-members in their org; users can insert/update their own profile
 CREATE POLICY p_users_select ON public.users
   FOR SELECT USING (
-    auth_user_id = auth.uid()
+    auth_user_id = public.current_auth_user_id()
     OR id IN (
       SELECT user_id FROM public.organisation_memberships
       WHERE org_id IN (SELECT public.current_user_org_ids())
@@ -192,11 +269,11 @@ CREATE POLICY p_users_select ON public.users
   );
 
 CREATE POLICY p_users_self_insert ON public.users
-  FOR INSERT WITH CHECK (auth_user_id = auth.uid());
+  FOR INSERT WITH CHECK (auth_user_id = public.current_auth_user_id());
 
 CREATE POLICY p_users_self_update ON public.users
-  FOR UPDATE USING (auth_user_id = auth.uid())
-  WITH CHECK (auth_user_id = auth.uid());
+  FOR UPDATE USING (auth_user_id = public.current_auth_user_id())
+  WITH CHECK (auth_user_id = public.current_auth_user_id());
 
 -- RFx Events: all 4 roles can SELECT; only non-auditor procurement roles can INSERT/UPDATE; only procurement_head can DELETE
 CREATE POLICY p_rfx_events_select ON public.rfx_events

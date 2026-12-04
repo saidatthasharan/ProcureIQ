@@ -74,6 +74,8 @@ function isPlaceholderValue(val: string | undefined): boolean {
     'YOUR_SUPABASE_URL',
     'YOUR_SUPABASE_ANON_KEY',
     'YOUR_SUPABASE_SERVICE_ROLE_KEY',
+    'YOUR_SUPABASE_JWT_SECRET',
+    'YOUR_SUPABASE_JWT_ISSUER',
     'YOUR_POSTGRES_CONNECTION_STRING',
     'YOUR_AWS_S3_BUCKET',
     'YOUR_NHOST_SUBDOMAIN',
@@ -139,11 +141,11 @@ function isValidPostgresConnectionString(connStr: string): boolean {
 
 function parseDatabaseProvider(
   rawProvider: string | undefined,
-  inferredDefault: DatabaseProvider,
+  defaultProvider: DatabaseProvider,
   issues: EnvValidationIssue[]
 ): DatabaseProvider {
   if (!rawProvider || rawProvider.trim() === '') {
-    return inferredDefault;
+    return defaultProvider;
   }
   const normalized = rawProvider.trim().toLowerCase();
   if (normalized === 'postgres' || normalized === 'supabase' || normalized === 'nhost') {
@@ -152,9 +154,9 @@ function parseDatabaseProvider(
   issues.push({
     variable: 'DATABASE_PROVIDER',
     severity: 'error',
-    message: `Invalid DATABASE_PROVIDER "${rawProvider}". Must be one of: postgres, supabase, nhost. Falling back to "${inferredDefault}".`,
+    message: `Invalid DATABASE_PROVIDER "${rawProvider}". Must be one of: supabase, postgres, nhost. Falling back to "${defaultProvider}".`,
   });
-  return inferredDefault;
+  return defaultProvider;
 }
 
 function parsePostgresAppRole(
@@ -228,7 +230,7 @@ export function loadAndValidateEnv(rawEnv: NodeJS.ProcessEnv = process.env): Ser
     });
   }
 
-  // Nhost Starter configuration (server-side only)
+  // Nhost configuration (optional provider — only active when DATABASE_PROVIDER="nhost" is explicitly set)
   const rawNhostSubdomain = rawEnv.NHOST_SUBDOMAIN;
   const rawNhostRegion = rawEnv.NHOST_REGION;
   const rawNhostPostgresUrl = rawEnv.NHOST_POSTGRES_URL;
@@ -297,7 +299,7 @@ export function loadAndValidateEnv(rawEnv: NodeJS.ProcessEnv = process.env): Ser
       nhostStorageUrl
   );
 
-  // Supabase PostgreSQL configuration
+  // Supabase PostgreSQL configuration (Selected Default Provider)
   const rawSupabaseUrl = rawEnv.SUPABASE_URL;
   const rawSupabaseAnonKey = rawEnv.SUPABASE_ANON_KEY;
   const rawSupabaseServiceKey = rawEnv.SUPABASE_SERVICE_ROLE_KEY;
@@ -328,33 +330,32 @@ export function loadAndValidateEnv(rawEnv: NodeJS.ProcessEnv = process.env): Ser
       ? rawDatabaseUrl!.trim()
       : null;
 
-  const resolvedConnectionString = validDatabaseUrl || validNhostPostgresUrl;
-  const hasAnyPostgresConnectionString = Boolean(resolvedConnectionString);
-
-  const inferredProvider: DatabaseProvider = nhostConfigured
-    ? 'nhost'
-    : hasValidSupabaseUrl && (hasSupabaseAnonKey || hasServiceRoleKey)
-    ? 'supabase'
-    : 'postgres';
-
+  // CRITICAL: Supabase is always the default selected provider.
+  // Nhost is never inferred automatically from NHOST_* env presence; it must be explicitly selected via DATABASE_PROVIDER="nhost".
   const databaseProvider = parseDatabaseProvider(
     rawEnv.DATABASE_PROVIDER,
-    inferredProvider,
+    'supabase',
     issues
   );
   const appRole = parsePostgresAppRole(rawEnv.POSTGRES_APP_ROLE, issues);
 
+  // Resolve active PostgreSQL connection string strictly according to the selected provider
+  const resolvedConnectionString =
+    databaseProvider === 'nhost'
+      ? validNhostPostgresUrl || validDatabaseUrl
+      : validDatabaseUrl;
+  const hasAnyPostgresConnectionString = Boolean(resolvedConnectionString);
+
   const supabaseConfigured =
     (hasValidSupabaseUrl && (hasSupabaseAnonKey || hasServiceRoleKey)) ||
-    hasDatabaseUrl ||
-    hasAnyPostgresConnectionString;
+    Boolean(validDatabaseUrl);
 
-  if (!supabaseConfigured && !nhostConfigured) {
+  if (!supabaseConfigured && !(databaseProvider === 'nhost' && nhostConfigured)) {
     issues.push({
       variable: 'SUPABASE_URL / SUPABASE_ANON_KEY / DATABASE_URL',
       severity: 'warning',
       message:
-        'Persistent PostgreSQL database (DATABASE_URL / NHOST_POSTGRES_URL / SUPABASE_URL) is not configured. Application is running without persistent database storage.',
+        'Persistent Supabase PostgreSQL database (DATABASE_URL / SUPABASE_URL) is not configured. Application is running without persistent database storage.',
     });
   }
 
@@ -375,7 +376,9 @@ export function loadAndValidateEnv(rawEnv: NodeJS.ProcessEnv = process.env): Ser
       embeddingModel: rawEnv.GEMINI_EMBEDDING_MODEL?.trim() || 'gemini-embedding-001',
     },
     postgres: {
-      configured: hasAnyPostgresConnectionString || supabaseConfigured,
+      configured:
+        hasAnyPostgresConnectionString ||
+        (databaseProvider === 'supabase' && supabaseConfigured),
       provider: databaseProvider,
       connectionStringConfigured: hasAnyPostgresConnectionString,
       connectionString: resolvedConnectionString,
@@ -397,7 +400,7 @@ export function loadAndValidateEnv(rawEnv: NodeJS.ProcessEnv = process.env): Ser
       url: hasValidSupabaseUrl ? rawSupabaseUrl!.trim() : null,
       anonKey: hasSupabaseAnonKey ? rawSupabaseAnonKey!.trim() : null,
       serviceRoleKeyConfigured: hasServiceRoleKey,
-      databaseUrlConfigured: hasDatabaseUrl || Boolean(validNhostPostgresUrl),
+      databaseUrlConfigured: Boolean(validDatabaseUrl),
     },
     awsS3: {
       configured: s3Configured,

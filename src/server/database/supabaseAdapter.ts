@@ -16,6 +16,10 @@ export type PersistenceStatusCode =
   | 'UNREACHABLE'
   | 'ERROR';
 
+export type ActiveRepositoryImplementation =
+  | 'PostgresPhaseF2RepositoryRegistry'
+  | 'InMemoryPhaseF2RepositoryRegistry';
+
 export interface DatabaseHealthReport {
   configured: boolean;
   provider?: DatabaseProvider;
@@ -24,6 +28,7 @@ export interface DatabaseHealthReport {
   verifiedTablesCount?: number;
   readWriteVerified: boolean;
   postgresRepositoryBound: boolean;
+  activeRepositoryImplementation?: ActiveRepositoryImplementation;
   persistentStorageActive: boolean;
   activeStorageEngine:
     | 'in_memory_ephemeral'
@@ -114,7 +119,7 @@ export class SupabasePostgresAdapter implements IDatabaseAdapter {
       Boolean(this.pgPool) ||
       this.env.supabase.configured ||
       this.env.postgres.configured ||
-      this.env.nhost.configured
+      (this.env.databaseProvider === 'nhost' && this.env.nhost.configured)
     );
   }
 
@@ -143,6 +148,10 @@ export class SupabasePostgresAdapter implements IDatabaseAdapter {
     const checkedAt = new Date().toISOString();
     const mode = this.getConnectionMode();
     const provider = this.env.databaseProvider;
+    const activeRepositoryImplementation: ActiveRepositoryImplementation =
+      this.postgresRepositoryBound
+        ? 'PostgresPhaseF2RepositoryRegistry'
+        : 'InMemoryPhaseF2RepositoryRegistry';
     const safeHost =
       extractSafeHost(this.env.postgres.connectionString) ||
       extractSafeHost(this.env.supabase.url) ||
@@ -161,12 +170,13 @@ export class SupabasePostgresAdapter implements IDatabaseAdapter {
         verifiedTablesCount: 0,
         readWriteVerified: false,
         postgresRepositoryBound: false,
+        activeRepositoryImplementation: 'InMemoryPhaseF2RepositoryRegistry',
         persistentStorageActive: false,
         activeStorageEngine: 'in_memory_ephemeral',
         mode: 'unconfigured',
         status: 'NOT_CONFIGURED',
         message:
-          'Persistent storage is not configured. Running in ephemeral in-memory mode. Set DATABASE_URL / NHOST_POSTGRES_URL (or SUPABASE_URL + key) to enable PostgreSQL persistence.',
+          'Persistent storage is not configured. Running in ephemeral in-memory mode. Set DATABASE_URL (or SUPABASE_URL + key) to enable Supabase PostgreSQL persistence.',
         projectHost: null,
         checkedAt,
         latencyMs: null,
@@ -203,6 +213,7 @@ export class SupabasePostgresAdapter implements IDatabaseAdapter {
             verifiedTablesCount,
             readWriteVerified: false,
             postgresRepositoryBound: false,
+            activeRepositoryImplementation,
             persistentStorageActive: false,
             activeStorageEngine: 'in_memory_ephemeral',
             mode,
@@ -258,6 +269,7 @@ export class SupabasePostgresAdapter implements IDatabaseAdapter {
             verifiedTablesCount,
             readWriteVerified: true,
             postgresRepositoryBound: true,
+            activeRepositoryImplementation: 'PostgresPhaseF2RepositoryRegistry',
             persistentStorageActive: true,
             activeStorageEngine: 'supabase_postgres_persistent',
             mode,
@@ -278,6 +290,7 @@ export class SupabasePostgresAdapter implements IDatabaseAdapter {
           verifiedTablesCount,
           readWriteVerified: false,
           postgresRepositoryBound: this.postgresRepositoryBound,
+          activeRepositoryImplementation,
           persistentStorageActive: false,
           activeStorageEngine: 'in_memory_ephemeral',
           mode,
@@ -289,8 +302,12 @@ export class SupabasePostgresAdapter implements IDatabaseAdapter {
         };
       } catch (err) {
         const latencyMs = Date.now() - start;
-        const reason =
+        const rawReason =
           err instanceof Error ? err.message : 'Unknown PostgreSQL driver error';
+        const reason = rawReason.replace(
+          /postgres(?:ql)?:\/\/[^\s"']+/gi,
+          'postgresql://[REDACTED]'
+        );
         return {
           configured: true,
           provider,
@@ -298,12 +315,13 @@ export class SupabasePostgresAdapter implements IDatabaseAdapter {
           schemaVerified: false,
           verifiedTablesCount: 0,
           readWriteVerified: false,
-          postgresRepositoryBound: false,
+          postgresRepositoryBound: this.postgresRepositoryBound,
+          activeRepositoryImplementation,
           persistentStorageActive: false,
           activeStorageEngine: 'in_memory_ephemeral',
           mode,
           status: 'UNREACHABLE',
-          message: `PostgreSQL database (${provider}) could not be reached (${reason}). Persistent storage is unavailable; running in ephemeral in-memory mode.`,
+          message: `PostgreSQL database (${provider}) could not be reached (${reason}). Persistent storage is unavailable.`,
           projectHost: safeHost,
           checkedAt,
           latencyMs,
@@ -344,6 +362,7 @@ export class SupabasePostgresAdapter implements IDatabaseAdapter {
               schemaVerified: true,
               readWriteVerified: true,
               postgresRepositoryBound: true,
+              activeRepositoryImplementation: 'PostgresPhaseF2RepositoryRegistry',
               persistentStorageActive: true,
               activeStorageEngine: 'supabase_postgres_persistent',
               mode,
@@ -364,6 +383,7 @@ export class SupabasePostgresAdapter implements IDatabaseAdapter {
             schemaVerified: true,
             readWriteVerified: false,
             postgresRepositoryBound: this.postgresRepositoryBound,
+            activeRepositoryImplementation,
             persistentStorageActive: false,
             activeStorageEngine: 'in_memory_ephemeral',
             mode,
@@ -385,6 +405,7 @@ export class SupabasePostgresAdapter implements IDatabaseAdapter {
             schemaVerified: false,
             readWriteVerified: false,
             postgresRepositoryBound: false,
+            activeRepositoryImplementation,
             persistentStorageActive: false,
             activeStorageEngine: 'in_memory_ephemeral',
             mode,
@@ -404,6 +425,7 @@ export class SupabasePostgresAdapter implements IDatabaseAdapter {
           schemaVerified: false,
           readWriteVerified: false,
           postgresRepositoryBound: false,
+          activeRepositoryImplementation,
           persistentStorageActive: false,
           activeStorageEngine: 'in_memory_ephemeral',
           mode,
@@ -423,6 +445,7 @@ export class SupabasePostgresAdapter implements IDatabaseAdapter {
           schemaVerified: false,
           readWriteVerified: false,
           postgresRepositoryBound: false,
+          activeRepositoryImplementation,
           persistentStorageActive: false,
           activeStorageEngine: 'in_memory_ephemeral',
           mode,
@@ -444,12 +467,13 @@ export class SupabasePostgresAdapter implements IDatabaseAdapter {
       schemaVerified: false,
       readWriteVerified: false,
       postgresRepositoryBound: false,
+      activeRepositoryImplementation: 'InMemoryPhaseF2RepositoryRegistry',
       persistentStorageActive: false,
       activeStorageEngine: 'in_memory_ephemeral',
       mode,
       status: 'NOT_CONFIGURED',
       message:
-        'DATABASE_URL / NHOST_POSTGRES_URL is present in environment variables, but no live PostgreSQL driver pool or read/write verification has been executed. Running in ephemeral in-memory mode.',
+        'DATABASE_URL is present in environment variables, but no live PostgreSQL driver pool or read/write verification has been executed. Running in ephemeral in-memory mode.',
       projectHost: safeHost,
       checkedAt,
       latencyMs: 0,

@@ -1,5 +1,8 @@
 import { DatabaseProvider, ServerEnvConfig, EnvValidationIssue } from '../config/env.ts';
-import { DatabaseHealthReport } from '../database/supabaseAdapter.ts';
+import {
+  ActiveRepositoryImplementation,
+  DatabaseHealthReport,
+} from '../database/supabaseAdapter.ts';
 import { ISystemRepository } from '../repositories/systemRepository.ts';
 
 export interface SafeHealthResponse {
@@ -17,6 +20,7 @@ export interface SafeHealthResponse {
     verifiedTablesCount?: number;
     readWriteVerified?: boolean;
     postgresRepositoryBound?: boolean;
+    activeRepositoryImplementation?: ActiveRepositoryImplementation;
     persistentStorageActive: boolean;
     activeStorageEngine?:
       | 'in_memory_ephemeral'
@@ -76,6 +80,11 @@ export class HealthService {
         verifiedTablesCount: dbHealth.verifiedTablesCount,
         readWriteVerified: dbHealth.readWriteVerified ?? false,
         postgresRepositoryBound: dbHealth.postgresRepositoryBound ?? false,
+        activeRepositoryImplementation:
+          dbHealth.activeRepositoryImplementation ??
+          (dbHealth.postgresRepositoryBound
+            ? 'PostgresPhaseF2RepositoryRegistry'
+            : 'InMemoryPhaseF2RepositoryRegistry'),
         persistentStorageActive: dbHealth.persistentStorageActive,
         activeStorageEngine: dbHealth.activeStorageEngine ?? 'in_memory_ephemeral',
         mode: dbHealth.mode,

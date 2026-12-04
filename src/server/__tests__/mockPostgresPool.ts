@@ -16,6 +16,7 @@ export interface StatefulMockPostgresPoolOptions {
   deployedTables?: readonly string[];
   rolePrivilegeMap?: Record<string, { rolsuper: boolean; rolbypassrls: boolean }>;
   failOnSqlPattern?: RegExp;
+  failOnConnect?: boolean;
 }
 
 /**
@@ -38,6 +39,8 @@ export class StatefulMockPostgresPool implements IPostgresPool {
     { rolsuper: boolean; rolbypassrls: boolean }
   >;
   public failOnSqlPattern: RegExp | null;
+  public failOnConnect: boolean;
+  public ended = false;
   public activeCheckedOutClients = 0;
   public lastReleasedClientSessionVars: Record<string, string> = {};
   public lastReleasedClientRole = 'postgres';
@@ -55,6 +58,7 @@ export class StatefulMockPostgresPool implements IPostgresPool {
       bypass_test_role: { rolsuper: false, rolbypassrls: true },
     };
     this.failOnSqlPattern = options.failOnSqlPattern ?? null;
+    this.failOnConnect = Boolean(options.failOnConnect);
 
     for (const tbl of REQUIRED_PHASE_F2_TABLES) {
       this.tables[tbl] = [];
@@ -80,6 +84,14 @@ export class StatefulMockPostgresPool implements IPostgresPool {
   }
 
   public async connect(): Promise<IPostgresPoolClient> {
+    if (this.ended) {
+      throw new Error('Cannot acquire client from an ended PostgreSQL pool');
+    }
+    if (this.failOnConnect) {
+      throw new Error(
+        'connect ECONNREFUSED 127.0.0.1:5432 (postgresql://procureiq_user:super-secret-password@127.0.0.1:5432/procureiq)'
+      );
+    }
     this.activeCheckedOutClients++;
     let inTransaction = false;
     let activeRole = 'postgres';
@@ -163,11 +175,20 @@ export class StatefulMockPostgresPool implements IPostgresPool {
 
         // 3. Transaction-local session configuration
         if (sql.includes("set_config('request.jwt.claim.sub'")) {
-          sessionVars['request.jwt.claim.sub'] = String(params[0] ?? '');
-          sessionVars['procureiq.org_id'] = String(params[1] ?? '');
-          sessionVars['procureiq.user_role'] = String(params[2] ?? '');
-          sessionVars['procureiq.environment_scope'] = String(params[3] ?? '');
-          sessionVars['procureiq.actor_identity'] = String(params[4] ?? '');
+          if (sql.includes("set_config('request.jwt.claims'")) {
+            sessionVars['request.jwt.claim.sub'] = String(params[0] ?? '');
+            sessionVars['request.jwt.claims'] = String(params[1] ?? '');
+            sessionVars['procureiq.org_id'] = String(params[2] ?? '');
+            sessionVars['procureiq.user_role'] = String(params[3] ?? '');
+            sessionVars['procureiq.environment_scope'] = String(params[4] ?? '');
+            sessionVars['procureiq.actor_identity'] = String(params[5] ?? '');
+          } else {
+            sessionVars['request.jwt.claim.sub'] = String(params[0] ?? '');
+            sessionVars['procureiq.org_id'] = String(params[1] ?? '');
+            sessionVars['procureiq.user_role'] = String(params[2] ?? '');
+            sessionVars['procureiq.environment_scope'] = String(params[3] ?? '');
+            sessionVars['procureiq.actor_identity'] = String(params[4] ?? '');
+          }
           return { rows: [], rowCount: 1 };
         }
         if (sql.includes("set_config('procureiq.health_probe'")) {
@@ -1429,6 +1450,10 @@ export class StatefulMockPostgresPool implements IPostgresPool {
     };
 
     return client;
+  }
+
+  public async end(): Promise<void> {
+    this.ended = true;
   }
 
   public getTableCount(tableName: string): number {

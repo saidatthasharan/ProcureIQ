@@ -16,8 +16,14 @@ import {
 } from '../../types/procurement.ts';
 import { DocumentChunkRecord } from '../../types/ragLab.ts';
 import { EnvironmentScope, RequestIsolationContext } from '../../types/sandbox.ts';
+import { ServerEnvConfig } from '../config/env.ts';
+import { createNodePgPool, IPostgresPool } from '../database/postgresClient.ts';
 import { assertIsolationBoundaryMatch } from '../middleware/isolationGuard.ts';
 import { ApiError } from '../middleware/errorHandler.ts';
+import {
+  createPostgresPhaseF2RepositoryRegistry,
+  IPrivateBinaryObjectStore,
+} from './postgresPhaseF2Repositories.ts';
 
 /**
  * Phase F.2 — Relational Domain Entity Models & Repository Interfaces.
@@ -767,13 +773,85 @@ class InMemoryAppendOnlyAuditRepository implements IAppendOnlyAuditRepository {
   }
 }
 
-export function createPhaseF2RepositoryRegistry(): IPhaseF2RepositoryRegistry {
-  return {
-    organisations: new InMemoryOrganisationRepository(),
-    rfxEvents: new InMemoryRfxEventRepository(),
-    documentVault: new InMemoryDocumentVaultRepository(),
-    extractions: new InMemoryExtractionAndQuotationRepository(),
-    scenariosAndAwards: new InMemoryScenarioAndAwardRepository(),
-    auditLedger: new InMemoryAppendOnlyAuditRepository(),
-  };
+export class InMemoryPhaseF2RepositoryRegistry
+  implements IPhaseF2RepositoryRegistry
+{
+  public readonly organisations = new InMemoryOrganisationRepository();
+  public readonly rfxEvents = new InMemoryRfxEventRepository();
+  public readonly documentVault = new InMemoryDocumentVaultRepository();
+  public readonly extractions = new InMemoryExtractionAndQuotationRepository();
+  public readonly scenariosAndAwards = new InMemoryScenarioAndAwardRepository();
+  public readonly auditLedger = new InMemoryAppendOnlyAuditRepository();
+}
+
+export function createInMemoryPhaseF2RepositoryRegistry(): InMemoryPhaseF2RepositoryRegistry {
+  return new InMemoryPhaseF2RepositoryRegistry();
+}
+
+export interface PhaseF2RepositoryFactoryOptions {
+  env?: ServerEnvConfig;
+  pgPool?: IPostgresPool;
+  objectStore?: IPrivateBinaryObjectStore;
+  /**
+   * When true, automatically instantiates a live `pg.Pool` from `env.postgres.connectionString`
+   * if `pgPool` was not explicitly provided. Defaults to `true` when `env.nodeEnv !== 'test'`.
+   */
+  autoCreatePoolFromEnv?: boolean;
+  /**
+   * Explicit escape hatch strictly for isolated unit tests (e.g. JWT auth middleware tests)
+   * that run under `NODE_ENV=production` without a database pool. Never enabled by server runtime.
+   */
+  allowInMemoryInProductionForTests?: boolean;
+}
+
+/**
+ * Selects the runtime Phase F.2 repository registry implementation:
+ * 1. If an `IPostgresPool` is provided, binds `PostgresPhaseF2RepositoryRegistry`.
+ * 2. If valid Supabase / PostgreSQL connection credentials exist in `env.postgres.connectionString`
+ *    and `autoCreatePoolFromEnv` is active (default for `development` and `production`),
+ *    creates a live `pg.Pool` and binds `PostgresPhaseF2RepositoryRegistry`.
+ * 3. If `env.nodeEnv === 'production'` and no PostgreSQL pool or connection string is available,
+ *    fails closed with `503 PRODUCTION_IN_MEMORY_FALLBACK_FORBIDDEN` (unless `allowInMemoryInProductionForTests` is set).
+ * 4. Otherwise (isolated development / unit tests), returns `InMemoryPhaseF2RepositoryRegistry`.
+ */
+export function createPhaseF2RepositoryRegistry(
+  options: PhaseF2RepositoryFactoryOptions = {}
+): IPhaseF2RepositoryRegistry {
+  const appRole = options.env?.postgres.appRole ?? 'procureiq_app';
+
+  if (options.pgPool) {
+    return createPostgresPhaseF2RepositoryRegistry(options.pgPool, {
+      appRole,
+      objectStore: options.objectStore,
+    });
+  }
+
+  const shouldAutoCreatePool =
+    options.autoCreatePoolFromEnv ??
+    (options.env ? options.env.nodeEnv !== 'test' : false);
+
+  if (
+    shouldAutoCreatePool &&
+    options.env?.postgres.connectionStringConfigured &&
+    options.env.postgres.connectionString
+  ) {
+    const livePool = createNodePgPool(options.env.postgres.connectionString);
+    return createPostgresPhaseF2RepositoryRegistry(livePool, {
+      appRole,
+      objectStore: options.objectStore,
+    });
+  }
+
+  if (
+    options.env?.nodeEnv === 'production' &&
+    !options.allowInMemoryInProductionForTests
+  ) {
+    throw new ApiError(
+      503,
+      'PRODUCTION_IN_MEMORY_FALLBACK_FORBIDDEN',
+      'Production runtime cannot fall back to ephemeral in-memory repositories. Configure a valid Supabase PostgreSQL DATABASE_URL.'
+    );
+  }
+
+  return createInMemoryPhaseF2RepositoryRegistry();
 }

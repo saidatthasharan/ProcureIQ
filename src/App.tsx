@@ -1396,10 +1396,13 @@ export default function App() {
               </div>
               {!sidebarCollapsed && (
                 <div className="truncate">
-                  <div className="text-sm font-semibold tracking-tight text-white leading-none">
+                  <div className="text-[9px] font-semibold uppercase tracking-wider text-indigo-400 leading-none">
+                    MyMark
+                  </div>
+                  <div className="text-sm font-semibold tracking-tight text-white leading-tight">
                     ProcureIQ
                   </div>
-                  <div className="text-[10px] text-slate-400 mt-0.5 truncate">
+                  <div className="text-[10px] text-slate-400 truncate">
                     Autonomous Sourcing
                   </div>
                 </div>
@@ -1529,9 +1532,9 @@ export default function App() {
             >
               <button
                 onClick={() => handleNavigate('overview')}
-                className="hover:text-[#18181B] transition-colors cursor-pointer"
+                className="hover:text-[#18181B] transition-colors cursor-pointer font-medium"
               >
-                ProcureIQ
+                MyMark ProcureIQ
               </button>
               <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               <select
