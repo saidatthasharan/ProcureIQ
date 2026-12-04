@@ -53,20 +53,44 @@ export function validateNonSuperuserAppRole(roleName: string | undefined): strin
 }
 
 /**
- * Deterministically derives a RFC-4122 v5-like UUID from an organisation + actor identity
- * when an explicit `auth_user_id` UUID is not supplied in the request context.
+ * Converts a JWT `sub` claim (either a native RFC-4122 UUID or a symbolic user identifier)
+ * into a canonical lowercase UUID for `public.users.auth_user_id`.
+ */
+export function deriveAuthUserUuidFromSubject(subject: string): string {
+  const trimmed = subject.trim();
+  if (
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      trimmed
+    )
+  ) {
+    return trimmed.toLowerCase();
+  }
+  const digest = crypto
+    .createHash('sha256')
+    .update(`procureiq:jwt_sub:${trimmed}`)
+    .digest('hex');
+  return [
+    digest.slice(0, 8),
+    digest.slice(8, 12),
+    `4${digest.slice(13, 16)}`,
+    `a${digest.slice(17, 20)}`,
+    digest.slice(20, 32),
+  ].join('-');
+}
+
+/**
+ * Deterministically derives a RFC-4122 v5-like UUID from a verified `authUserId` or
+ * an organisation + actor identity when an explicit `auth_user_id` UUID is not supplied.
  */
 export function deriveDeterministicAuthUserId(
   ctx: RequestIsolationContext,
   explicitUuid?: string
 ): string {
-  if (
-    explicitUuid &&
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-      explicitUuid.trim()
-    )
-  ) {
-    return explicitUuid.trim().toLowerCase();
+  if (explicitUuid && explicitUuid.trim().length > 0) {
+    return deriveAuthUserUuidFromSubject(explicitUuid);
+  }
+  if (ctx.authUserId && ctx.authUserId.trim().length > 0) {
+    return deriveAuthUserUuidFromSubject(ctx.authUserId);
   }
   const digest = crypto
     .createHash('sha256')

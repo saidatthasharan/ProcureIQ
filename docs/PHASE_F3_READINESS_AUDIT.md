@@ -1,108 +1,110 @@
-# ProcureIQ — Phase F.3 Readiness Audit, Remediation & Acceptance Gate
+# MyMark ProcureIQ — Phase F.3 Readiness Audit & Final Pre-Supabase Acceptance Report
 
-**Audit & Remediation Timestamp:** 2026-12-03  
+**Audit & Remediation Timestamp:** 2026-12-04  
+**Product Identity:** **MyMark ProcureIQ** *(Independent enterprise procurement intelligence product within the MyMark parent brand ecosystem)*  
 **AI Studio Applet ID:** `47c15965-905e-44be-8276-cbed4ada1f46`  
 **Dev URL:** `https://ais-dev-m6z65mhyu5mfbqf7ilqu6e-1023257198414.asia-southeast1.run.app`  
 **Shared URL:** `https://ais-pre-m6z65mhyu5mfbqf7ilqu6e-1023257198414.asia-southeast1.run.app`  
 **Target GitHub Repository:** `saidatthasharan/ProcureIQ` (`main`)  
-**Reconciled GitHub Main Commit:** `3c069a5520a5fd51fb42ea915e901ff8770b4104` (`3c069a5`)  
-**Phase F.3 Final Readiness Decision:** **`READY WITH BLOCKERS`** *(All code-level security, JWT multi-algorithm/rotation, SQL migration, storage vault, and persistence-honesty blockers closed; remaining blockers are strictly external Supabase project credentials and live database wiring)*
+**Latest Verified GitHub Commit:** `25fab3f0408529b0d2a2f2ee89dbcfe6f47383b9` (`25fab3f`)  
+**Final Pre-Supabase Readiness Verdict:** **`READY FOR SUPABASE CONNECTION`**
 
 ---
 
-## 1. Reconciled Test Evidence (`40 / 40` Deterministic Automated Tests)
+## 1. Reconciled Automated Test Evidence (`52 / 52` Passing Across 11 Suites)
 
 ### 1.1 Historical Test Count Reconciliation
-- **30 / 30 Baseline (Post-Release 3 / Phase F.1)**: Comprised 7 Phase F.1 foundation tests + 11 Release 1 domain engine tests + 6 Release 2 sandbox & storage boundary tests + 5 Release 3 product transformation tests + 1 initial F.2 smoke check = 30 tests.
-- **34 / 34 Baseline (Phase F.2 Completion)**: Expanded the Phase F.2 suite to 4 comprehensive tests covering secret-leak detection, 26-table SQL migration validation, full 10-step RFx operational lifecycle, and cross-tenant/RBAC/audit-immutability enforcement (`7 + 11 + 6 + 5 + 4 + 1 = 34` tests across 8 suites).
-- **38 / 38 Baseline (Initial Phase F.3 Readiness Audit)**: Added Suite 9 (`Phase F.3 Readiness Audit`) with 4 tests covering runtime restart persistence loss, `NODE_ENV=production` unauthenticated & simulated header rejection, HS256 JWT verification, and SHA-256 duplicate upload idempotency (`34 + 4 = 38` tests).
-- **40 / 40 Authoritative Reconciled Baseline (Phase F.3 Remediation & Acceptance Gate)**: Added 2 additional multi-assertion tests in Suite 9 covering asymmetric `RS256` & `ES256` JWT verification, `kid`-based key rotation, `iss`/`aud`/`nbf` validation, `service_role` rejection, `user_metadata`/header role-escalation blocks, storage filename traversal & MIME/size/version-immutability guards, and the 4-state persistence truth table (`38 + 2 = 40` tests across 9 suites).
+- **30 / 30 Baseline (Post-Release 3 / Phase F.1)**: 8 Phase F.1 foundation tests + 11 Release 1 domain engine tests + 6 Release 2 sandbox & storage boundary tests + 5 Release 3 product transformation tests = 30 tests.
+- **34 / 34 Baseline (Phase F.2 Completion)**: Added Suite 8 (`Phase F.1 Reconciliation & Phase F.2`) with 4 end-to-end API workflow, static SQL migration, and tenant-isolation tests (`30 + 4 = 34`).
+- **40 / 40 Baseline (Phase F.3 Initial Security Remediation)**: Added Suite 9 (`Phase F.3 Readiness Audit`) with 6 tests covering process-restart ephemeral loss, production JWT enforcement, `HS256`/`RS256`/`ES256` + `kid` rotation, SHA-256 upload idempotency, and the 4-state health truth table (`34 + 6 = 40`).
+- **44 / 44 Baseline (Phase F.3 Provider-Neutral PostgreSQL Stage 1 & 2)**: Added Suite 10 (`Phase F.3 Stage 1 & Stage 2`) with 4 tests verifying provider-neutral PostgreSQL config, native `pgPool` 4-state health checks, full 6-repository `PostgresPhaseF2RepositoryRegistry` persistence across simulated restarts, and non-superuser `SET LOCAL ROLE procureiq_app` transaction rollback (`40 + 4 = 44`).
+- **50 / 50 Baseline (Commit `25fab3f` — Runtime Integration & Supabase Readiness)**: Added Suite 11 (`Phase F.3 Runtime Integration & Supabase Readiness`) with 6 tests verifying `DATABASE_PROVIDER="supabase"` default, runtime wiring into `createApiApp`, `503 PRODUCTION_IN_MEMORY_FALLBACK_FORBIDDEN`, credential redaction on DB failure, cross-tenant isolation on `PostgresPhaseF2RepositoryRegistry`, and the conditional live PostgreSQL gate (`44 + 6 = 50`).
+- **52 / 52 Authoritative Final Pre-Supabase Baseline (Current)**: Added Suite 11 Tests 7 & 8 verifying `SupabasePrivateBinaryObjectStore` (`supplier-documents-vault`, `503 PRODUCTION_IN_MEMORY_STORAGE_FORBIDDEN`, org-scoped object paths, SHA-256 upload/download integrity, `x-upsert: false` immutability, atomic PostgreSQL metadata rollback on storage upload failure) and database-backed organisation membership & role verification (`public.users` + `public.organisation_memberships`, `403 ORG_MEMBERSHIP_NOT_FOUND`, `403 USER_ACCOUNT_INACTIVE`, `403 ROLE_ESCALATION_FORBIDDEN`, and `sub`-only JWT membership resolution) (`50 + 2 = 52`).
 
-### 1.2 Exact Test Command, Files & Execution Breakdown
-- **Exact Test Command**: `npm test` (executes `tsx --test src/server/__tests__/backend.test.ts`)
-- **Test File**: `src/server/__tests__/backend.test.ts`
-- **Total Suites**: `9`
-- **Total Tests Executed**: `40` (`40 passed`, `0 failed`, `0 skipped`, `0 conditional`, `0 todo`)
-- **Execution Environment Classification**:
-  - **In-Memory / Mock Adapter & Static SQL Validator Tests**: `40 / 40 PASS`
-  - **Live Supabase PostgreSQL & Live Supabase Auth Integration Tests**: `0 Executed` (Blocked on `BLK-F3-01` — no dedicated ProcureIQ Supabase project credentials configured)
+### 1.2 Exact Test Breakdown by Category (Never Mixing Mock and Live Tests)
 
-| Suite # | Suite Title in `src/server/__tests__/backend.test.ts` | Tests | Status |
-| :--- | :--- | :--- | :--- |
-| **Suite 1** | `Phase F.1 — Environment Configuration & Validation` | 3 | **3 / 3 PASS** |
-| **Suite 2** | `Phase F.1 — Supabase Database Adapter Abstraction` | 1 | **1 / 1 PASS** |
-| **Suite 3** | `Phase F.1 — Express API Endpoints, Validation & Error Handling` | 3 | **3 / 3 PASS** |
-| **Suite 4** | `Phase F.1 — Existing Deterministic Procurement Calculation Engine Preservation` | 1 | **1 / 1 PASS** |
-| **Suite 5** | `Release 1 — Domain Integrity, State Management, Governance & Audit Tests` | 11 | **11 / 11 PASS** |
-| **Suite 6** | `Release 2 — Integrated Procurement Sandbox, Ground-Truth Assertions & Six Logical Storage Boundaries` | 6 | **6 / 6 PASS** |
-| **Suite 7** | `Full Product Transformation — Versioned SHA-256 Decision Fingerprinting, 6-Format Binary Documents, 10-Domain Factory & 5-Stage Hybrid RAG` | 5 | **5 / 5 PASS** |
-| **Suite 8** | `Phase F.1 Reconciliation & Phase F.2 — Relational Schema Migrations, Real API Workflows, Tenant Isolation & Security Tests` | 4 | **4 / 4 PASS** |
-| **Suite 9** | `Phase F.3 Readiness Audit — Ephemeral Restart Loss, Production JWT Enforcement, Storage Access Restrictions & Upload Idempotency (In-Memory / Mock Adapter Suite)` | 6 | **6 / 6 PASS** |
-| **TOTAL** | **All Automated Verification Suites (`src/server/__tests__/backend.test.ts`)** | **40** | **40 / 40 PASS** |
+- **Exact Command**: `npm test` (`tsx --test src/server/__tests__/backend.test.ts`)
+- **Total Suites**: `11`
+- **Total Tests Executed**: `52` (`52 passed`, `0 failed`, `0 skipped`, `1 conditional offline gate`, `0 todo`)
+
+| Test Category | Executed | Passed | Failed | Skipped | Conditional | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **1. Unit & Deterministic Procurement Engine Tests** (Suites 1–7) | 30 | 30 | 0 | 0 | 0 | Env validation, Release 1 domain engine, Release 2 sandbox & 6 boundaries, Release 3 SHA-256 fingerprint, 6-format parser, 10-domain factory, 5-stage RAG |
+| **2. In-Memory API Workflow & JWT Auth Security Tests** (Suites 8–9) | 9 | 9 | 0 | 0 | 0 | 10-step RFx workflow, `HS256`/`RS256`/`ES256` JWT verification, `kid` key rotation, upload idempotency, 4-state health adapter |
+| **3. Static SQL Migration Validation Tests** (Suite 8 Test 2) | 1 | 1 | 0 | 0 | 0 | Verifies `0001` & `0002` SQL migrations (`26` tables, `26` forced RLS tables, `50` policies, composite FKs, hardened `SECURITY DEFINER` functions) |
+| **4. Mock PostgreSQL & Mock Supabase Storage HTTP Tests** (Suite 10 Tests 1–4; Suite 11 Tests 1–5, 7–8) | 11 | 11 | 0 | 0 | 0 | `PostgresPhaseF2RepositoryRegistry` (all 6 repositories), `SupabasePrivateBinaryObjectStore`, DB-backed membership verification (`public.users` + `public.organisation_memberships`), atomic rollback, fail-closed production |
+| **5. Conditional Live PostgreSQL Gate** (Suite 11 Test 6) | 1 | 1 | 0 | 0 | 1 | Runs live `NodePgPool` probe when `LIVE_POSTGRES_TEST_URL` is set; emits explicit diagnostic notice in offline CI |
+| **6. Live External Supabase PostgreSQL & Live Supabase Storage Tests** | **0** | **0** | **0** | **0** | **0** | Requires external dedicated MyMark ProcureIQ Supabase project credentials (`DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`) |
+| **TOTAL AUTOMATED SUITE** | **52** | **52** | **0** | **0** | **1** | **52 / 52 PASS** |
 
 ---
 
-## 2. Authentication Review & Code-Level Remediations (`src/server/middleware/isolationGuard.ts`)
+## 2. Persistent Private Document Storage Verification (`SupabasePrivateBinaryObjectStore`)
 
-| Finding ID | Security Review Area | Vulnerability / Gap Identified | Code-Level Remediation Implemented |
-| :--- | :--- | :--- | :--- |
-| **AUTH-01** | **Signing Algorithms & Key Rotation** | Previously assumed only `HS256` with a single static secret. Modern Supabase Auth projects support asymmetric `ES256` (ECDSA P-256) and `RS256` (RSA-2048+) with `kid`-based key rotation via JWKS. | Implemented `verifySupabaseJwtToken()` supporting `HS256`, `RS256`, and `ES256`, plus `keysByKid` (`SUPABASE_JWT_KEYS_JSON`) and `previousJwtSecrets` (`SUPABASE_PREVIOUS_JWT_SECRETS`). Tokens presenting an unknown/revoked `kid` are rejected with `401 UNKNOWN_JWT_KEY_ID`. |
-| **AUTH-02** | **Issuer (`iss`), Audience (`aud`) & Temporal Claims (`exp`, `nbf`)** | Previously checked `exp` and `sub` only, without verifying `iss`, `aud`, or `nbf`. | Enforced `iss` validation against `SUPABASE_JWT_ISSUER` / `${SUPABASE_URL}/auth/v1` (`401 INVALID_JWT_ISSUER`), `aud` validation requiring `"authenticated"` (`401 INVALID_JWT_AUDIENCE`), `exp` (`401 EXPIRED_JWT_TOKEN`), and `nbf` (`401 TOKEN_NOT_YET_VALID`). |
-| **AUTH-03** | **Production Ephemeral Fallback Hardening** | In non-configured environments, a static fallback string was present in the constructor. | Replaced static fallback with a per-process CSPRNG `crypto.randomBytes(32).toString('hex')` in non-production modes and `null` (fail-closed `401 JWT_VERIFIER_KEY_MISSING`) when `NODE_ENV=production` and no key is configured. |
-| **AUTH-04** | **Service-Role Token Rejection on Client Routes** | A leaked or misused `service_role` JWT (`role: "service_role"`) could otherwise be passed as a Bearer token on user API routes. | Explicitly blocks any JWT with `claims.role === 'service_role'` on client API routes with `403 SERVICE_ROLE_TOKEN_FORBIDDEN`. |
-| **AUTH-05** | **Untrusted `user_metadata` & Header Role Escalation** | In Supabase Auth, `user_metadata` is editable by the end user, whereas `app_metadata` is server-controlled. A user could attempt to inject `procureiq_role: "procurement_head"` into `user_metadata` or pass `x-procureiq-role: procurement_head` alongside a buyer/auditor JWT. | `SupabaseJwtSessionIdentityResolver` resolves `org_id` and `procureiq_role` strictly from server-controlled `app_metadata`, rejects conflicting `user_metadata` role/org claims (`403 ROLE_ESCALATION_FORBIDDEN` / `403 UNTRUSTED_USER_METADATA_CLAIM`), and rejects conflicting `x-procureiq-role` headers (`403 ROLE_ESCALATION_FORBIDDEN`). |
-
----
-
-## 3. Database & Tenant-Isolation Review (`/supabase/migrations/0001_*.sql` & `0002_*.sql`)
-
-1. **Composite Tenant-Scoped Foreign Keys (`0001_phase_f2_core_procurement_schema.sql`)**:
-   - Every child table includes `org_id` and enforces composite foreign keys `(parent_id, org_id) REFERENCES public.<parent_table>(id, org_id)` across all 26 tables, including newly added composite foreign keys `fk_ext_job_supplier`, `fk_ext_job_document`, `fk_doc_chunks_rfx`, `fk_doc_chunks_supplier`, `fk_ucr_supplier`, `fk_ucr_item`, `fk_eq_extraction_job`, `fk_qli_supplier`, `fk_exc_supplier`, `fk_clarif_supplier`, `fk_scen_alloc_item`, `fk_award_rec_scenario`, and `fk_award_stages_rfx`.
-   - Multi-revision quotation line items enforce `CONSTRAINT uq_quotation_cell UNIQUE (org_id, quotation_id, item_id)` so Revision 2+ uploads never collide with Revision 1 cells.
-2. **Role-Gated `INSERT`, `UPDATE`, and `DELETE` RLS Policies (`0002_phase_f2_rls_and_storage_policies.sql`)**:
-   - All 26 tables have `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY`.
-   - 50 policies in `0002` enforce tenant membership (`public.current_user_org_ids()`) on `SELECT` and role checks (`public.user_has_org_role(org_id, ...)`) on `INSERT`, `UPDATE`, and `DELETE`.
-   - Read-only `auditor` users cannot insert, update, or delete rows in any procurement table.
-   - `DELETE` on `rfx_events`, `scenario_simulations`, and `scenario_allocations` is restricted exclusively to `procurement_head`.
-3. **Immutable Ledgers & Hardened `SECURITY DEFINER` Functions**:
-   - `public.audit_events` and `public.supplier_document_versions` define `SELECT` and `INSERT` RLS policies only (zero `UPDATE` or `DELETE` policies) and enforce `BEFORE UPDATE OR DELETE` triggers (`trg_audit_events_immutable` and `trg_supplier_doc_versions_immutable`) with `SET search_path = public`.
-   - `public.current_user_org_ids()` and `public.user_has_org_role()` declare `SECURITY DEFINER STABLE SET search_path = public` with `REVOKE ALL ON FUNCTION ... FROM PUBLIC` and `GRANT EXECUTE` restricted to `authenticated` and `service_role`.
-4. **Static vs. Live Schema Verification (`GET /api/schema/migrations`)**:
-   - `validatePhaseF2Migrations()` in `src/server/database/migrationRegistry.ts` explicitly returns `validationScope: "static_sql_files_only"` and `liveDatabaseSchemaVerified: false`.
-
----
-
-## 4. Document Storage Security Review
-
-1. **Private Bucket & Tenant-Folder Policies (`0002_phase_f2_rls_and_storage_policies.sql`)**:
-   - Bucket `supplier-documents-vault` is configured with `public = FALSE`, `file_size_limit = 26214400` (25 MB), and an explicit 7-type `allowed_mime_types` array.
-   - `storage.objects` policies `p_storage_supplier_docs_select` and `p_storage_supplier_docs_insert` verify `bucket_id = 'supplier-documents-vault'`, `array_length(storage.foldername(name), 1) >= 3`, and `(storage.foldername(name))[1] IN (SELECT public.current_user_org_ids())`. No `UPDATE` or `DELETE` policy exists on `storage.objects` for `supplier-documents-vault`.
-2. **Server-Side Filename, Size, MIME, Idempotency & Version Immutability Enforcement (`f2ProcurementService.ts` & `f2ProcurementRepositories.ts`)**:
-   - **Path Traversal Guard**: Filenames containing `..`, `/`, `\`, or leading `.` are rejected with `400 INVALID_DOCUMENT_FILENAME`.
-   - **Extension & MIME Validation**: Only `.pdf`, `.xlsx`, `.docx`, `.csv`, `.eml`, `.png`, `.jpg`, `.jpeg` and their corresponding canonical MIME types are accepted; executable or script extensions (e.g. `.exe`, `.sh`, `.html`, `.js`) are rejected with `415 UNSUPPORTED_DOCUMENT_MEDIA_TYPE`.
-   - **25 MB File Size Limit**: Payloads exceeding `26,214,400` bytes are rejected with `413 DOCUMENT_FILE_TOO_LARGE`.
-   - **SHA-256 Duplicate-Upload Idempotency**: Re-uploading identical content bytes for the same `(orgId, rfxId, supplierId)` returns the existing immutable version, extraction job, and quotation with `idempotentDuplicate: true`.
-   - **Version Immutability & Private Download Stream**: `DELETE /api/rfx/:rfxId/documents/:documentId/versions/:versionId` and any attempt to overwrite an existing version in `InMemoryDocumentVaultRepository` throw `403 DOCUMENT_VERSION_IMMUTABLE`. `GET /api/rfx/:rfxId/documents/:documentId/versions/:versionId/content` enforces tenant & environment isolation and returns `publicUrl: null` and `accessControl: "private_authenticated_stream"`.
-
----
-
-## 5. Persistence Architecture & Explicit 4-State Storage Truth Table
-
-`SupabasePostgresAdapter` (`src/server/database/supabaseAdapter.ts`) and `GET /api/health` enforce the following 4-state truth table, verified by automated test `Phase F.3 Readiness Audit #6`:
-
-| State | Operational Condition | `configured` | `endpointReachable` | `schemaVerified` | `readWriteVerified` | `postgresRepositoryBound` | `persistentStorageActive` | `activeStorageEngine` | `status` |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **State 1** | **In-memory development mode** (No Supabase / DB env vars set) | `false` | `false` | `false` | `false` | `false` | **`false`** | `in_memory_ephemeral` | `NOT_CONFIGURED` |
-| **State 2** | **Database credentials present, schema not verified** (REST endpoint returns 404 on `organisations` or `DATABASE_URL` only) | `true` | `true` (REST) / `false` (URL-only) | `false` | `false` | `false` | **`false`** | `in_memory_ephemeral` | `REACHABLE_SCHEMA_UNVERIFIED` (or `NOT_CONFIGURED` for URL-only) |
-| **State 3** | **Schema verified, read/write or PostgreSQL repositories not verified** (`GET /rest/v1/organisations` returns 200, but app repositories are still in-memory) | `true` | `true` | `true` | `false` | `false` | **`false`** | `in_memory_ephemeral` | `SCHEMA_VERIFIED_READ_WRITE_UNVERIFIED` |
-| **State 4** | **Fully verified Supabase persistence** (Schema verified + read/write verified + PostgreSQL repositories bound) | `true` | `true` | `true` | `true` | `true` | **`true`** | `supabase_postgres_persistent` | `CONNECTED` |
-
----
-
-## 6. Remaining Blockers & Exact Owner Actions Required
-
-| Blocker ID | Blocker Description | Exact Owner Action & Credentials Required |
+| Requirement | Implementation in `src/server/repositories/postgresPhaseF2Repositories.ts` | Verified By |
 | :--- | :--- | :--- |
-| **BLK-F3-01** | **Dedicated ProcureIQ Supabase Project Credentials Not Configured** | Provision a dedicated **ProcureIQ** development Supabase project (do not use MyMark or Urbana) and configure the following server-side environment variables: `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_JWT_SECRET` (or `SUPABASE_JWT_PUBLIC_KEY_PEM` / `SUPABASE_JWT_KEYS_JSON` + `SUPABASE_JWT_ISSUER`), and `DATABASE_URL`. |
-| **BLK-F3-02** | **Forward-Only Migrations `0001` & `0002` Not Yet Applied to Live Database** | Once `BLK-F3-01` credentials are provided, apply `/supabase/migrations/0001_phase_f2_core_procurement_schema.sql` and `/supabase/migrations/0002_phase_f2_rls_and_storage_policies.sql` to the dedicated ProcureIQ PostgreSQL instance. |
-| **BLK-F3-03** | **Live PostgreSQL Repository Binding (`PostgresPhaseF2RepositoryRegistry`) & Live Verification Pending Credentials** | Once `BLK-F3-01` and `BLK-F3-02` are complete, bind the operational repository interfaces (`IPhaseF2RepositoryRegistry`) to the live PostgreSQL connection (`postgresRepositoryBound: true`, `readWriteVerified: true`) and execute the live restart-persistence and RLS verification suite against the real database. |
+| **Dedicated Private Bucket (`supplier-documents-vault`)** | `PRIVATE_SUPPLIER_DOCUMENTS_BUCKET = 'supplier-documents-vault'`. Provisioned in `0002_phase_f2_rls_and_storage_policies.sql` with `public = FALSE`, `file_size_limit = 26214400` (25 MB), and explicit 7-MIME allowlist. | Suite 8 Test 2 & Suite 11 Test 7 |
+| **Never Publicly Accessible** | `SupabasePrivateBinaryObjectStore` never calls `/storage/v1/object/public/...`. Uploads use `POST /storage/v1/object/supplier-documents-vault/{path}` and downloads use `GET /storage/v1/object/authenticated/supplier-documents-vault/{path}` behind tenant-authorised backend routes (`publicUrl: null`). | Suite 9 Test 4 & Suite 11 Tests 5, 7 |
+| **Organisation-Scoped Object Paths** | `validateOrganisationScopedObjectPath(ctx.orgId, storageObjectKey)` enforces `{org_id}/{rfx_id}/{supplier_id}/v{n}_{filename}` (minimum 4 segments), blocks traversal (`..`, `\`, leading `/`) with `400 INVALID_STORAGE_OBJECT_KEY`, and blocks cross-tenant prefixes with `403 CROSS_ORGANISATION_ACCESS_DENIED`. | Suite 11 Test 7b, 7c |
+| **SHA-256 Integrity Verification** | Computes SHA-256 over raw bytes prior to upload (`422 DOCUMENT_HASH_MISMATCH` on mismatch) and re-verifies SHA-256 over downloaded bytes before returning content (`500 DOCUMENT_INTEGRITY_VERIFICATION_FAILED` on corruption). | Suite 11 Test 7c |
+| **Duplicate-Upload Idempotency & Immutable Versions** | Content-hash duplicate uploads return the existing version with `idempotentDuplicate: true`. Storage uploads set `x-upsert: false`; HTTP 409 conflicts and version delete attempts return `403 DOCUMENT_VERSION_IMMUTABLE`. | Suite 9 Test 4 & Suite 11 Test 7c |
+| **Transactional Metadata & Binary Failure Handling** | `PostgresDocumentVaultRepository.saveDocumentAndVersion()` invokes `this.objectStore.putObject()` inside `executeTenantScopedTransaction()`. If storage upload fails, the PostgreSQL transaction rolls back atomically, leaving zero orphaned rows in `supplier_documents` or `supplier_document_versions`. | Suite 11 Test 7d |
+| **Fail-Closed Production Guard & Credential Protection** | In `NODE_ENV=production`, `PostgresDocumentVaultRepository` rejects `InMemoryPrivateBinaryObjectStore` with `503 PRODUCTION_IN_MEMORY_STORAGE_FORBIDDEN`. `SUPABASE_SERVICE_ROLE_KEY` is stored in private `#serviceRoleKey` and redacted from all error messages and `/api/health`. | Suite 11 Tests 4, 7a, 7d |
+
+---
+
+## 3. PostgreSQL Repository Runtime Verification (`PostgresPhaseF2RepositoryRegistry`)
+
+All 6 operational repositories in `src/server/repositories/postgresPhaseF2Repositories.ts` have been verified method-by-method:
+
+1. **`PostgresOrganisationRepository` (`IOrganisationRepository`)**:
+   - `ensureOrganisation(ctx)`, `getOrganisation(ctx)`, `listMemberships(ctx)`, `provisionUserMembership(input)`, `verifyDatabaseMembership(input)`.
+   - Persists and queries `public.organisations`, `public.users`, and `public.organisation_memberships`.
+2. **`PostgresRfxEventRepository` (`IRfxEventRepository`)**:
+   - `createRfxEvent(ctx, rfx)`, `getRfxEvent(ctx, rfxId)`, `listRfxEvents(ctx)`, `updateRfxEvent(ctx, rfx)`, `inviteSupplierToRfx(ctx, rfxId, supplier)`, `upsertQuestionnaireResponses(ctx, rfxId, responses)`.
+   - Persists and queries `public.rfx_events`, `public.rfx_line_items`, `public.suppliers`, `public.rfx_suppliers`, `public.supplier_qualifications`, `public.questionnaire_questions`, `public.vendor_questionnaire_responses`, `public.evaluation_criteria`, `public.supplier_evaluation_scores`, `public.unit_conversion_rules`, `public.extraction_exceptions`, and `public.vendor_clarifications`.
+3. **`PostgresDocumentVaultRepository` (`IDocumentVaultRepository`)**:
+   - `saveDocumentAndVersion(ctx, doc, version, rawBytes)`, `getDocument(ctx, documentId)`, `listDocumentsForRfx(ctx, rfxId)`, `getDocumentVersion(ctx, versionId)`, `listVersionsForDocument(ctx, documentId)`, `getRawDocumentBytes(ctx, versionId)`, `attemptIllegalVersionMutationOrDelete(versionId)`, `getActiveObjectStoreImplementation()`.
+   - Persists metadata in `public.supplier_documents` and `public.supplier_document_versions` and binary payloads via `IPrivateBinaryObjectStore` (`SupabasePrivateBinaryObjectStore` in production).
+4. **`PostgresExtractionAndQuotationRepository` (`IExtractionAndQuotationRepository`)**:
+   - `saveExtractionJob(ctx, job)`, `getExtractionJob(ctx, jobId)`, `listExtractionJobsForRfx(ctx, rfxId)`, `saveDocumentChunks(ctx, rfxId, documentVersionId, chunks)`, `listDocumentChunksForRfx(ctx, rfxId)`, `saveExtractedQuotation(ctx, quotation)`, `listExtractedQuotationsForRfx(ctx, rfxId)`, `listActiveQuotationsForRfx(ctx, rfxId)`.
+   - Persists and queries `public.document_extraction_jobs`, `public.document_chunks`, `public.extracted_quotations`, and `public.quotation_line_items` (superseding prior revisions transactionally).
+5. **`PostgresScenarioAndAwardRepository` (`IScenarioAndAwardRepository`)**:
+   - `saveScenarioSimulation(ctx, simulation)`, `listScenarioSimulationsForRfx(ctx, rfxId)`, `getAwardRecommendation(ctx, rfxId)`, `saveAwardRecommendation(ctx, recommendation)`.
+   - Persists and queries `public.scenario_simulations`, `public.scenario_allocations`, `public.award_recommendations`, and `public.award_approval_stages`.
+6. **`PostgresAppendOnlyAuditRepository` (`IAppendOnlyAuditRepository`)**:
+   - `appendAuditEvent(ctx, rfxId, entry)`, `listAuditEventsForRfx(ctx, rfxId)`, `attemptIllegalMutationOrDelete(eventId)`.
+   - Persists and queries `public.audit_events` (append-only, immutable).
+
+---
+
+## 4. Authentication, Database-Backed Membership & RLS Review
+
+1. **Cryptographic JWT Verification (`src/server/middleware/isolationGuard.ts`)**:
+   - Validates `HS256`, `RS256`, and `ES256` signatures, `kid`-based key rotation (`SUPABASE_JWT_KEYS_JSON`), secret rotation (`SUPABASE_PREVIOUS_JWT_SECRETS`), `iss`, `aud` (`"authenticated"`), `exp`, `nbf`, and `sub`.
+   - Rejects `service_role` tokens on client routes (`403 SERVICE_ROLE_TOKEN_FORBIDDEN`) and untrusted `user_metadata` role/org claims (`403 ROLE_ESCALATION_FORBIDDEN` / `403 UNTRUSTED_USER_METADATA_CLAIM`).
+2. **Database-Backed Membership & Role Verification (`resolveContextAsync` + `verifyDatabaseMembership`)**:
+   - A cryptographically valid JWT is **not** treated as sufficient proof of organisation membership once an organisation exists in PostgreSQL.
+   - `SupabaseJwtSessionIdentityResolver.resolveContextAsync()` queries `public.users` and `public.organisation_memberships` for `auth_user_id = deriveAuthUserUuidFromSubject(claims.sub)`:
+     - Deactivated user (`is_active = false`) $\rightarrow$ `403 USER_ACCOUNT_INACTIVE`.
+     - Unprovisioned or revoked user on an existing organisation $\rightarrow$ `403 ORG_MEMBERSHIP_NOT_FOUND`.
+     - JWT role claim or request header conflicting with database membership role $\rightarrow$ `403 ROLE_ESCALATION_FORBIDDEN`.
+     - Standard Supabase JWT containing only `sub` $\rightarrow$ resolves `orgId`, `actorRole`, and `actorIdentity` directly from `public.organisation_memberships` (`membershipVerifiedFromDatabase: true`).
+3. **Hardened PostgreSQL RLS & Bootstrap Confinement (`0002_phase_f2_rls_and_storage_policies.sql`)**:
+   - Added `public.is_org_unbootstrapped(target_org_id TEXT)` (`SECURITY DEFINER STABLE SET search_path = public` with `REVOKE ALL FROM PUBLIC`) so `p_organisations_select`, `p_organisations_insert`, `p_organisations_update`, and `p_org_memberships_mutate` only permit transaction-scoped bootstrap when an organisation has 0 provisioned members, and strictly enforce `public.current_user_org_ids()` and `public.user_has_org_role()` thereafter.
+
+---
+
+## 5. Remaining Live Supabase Connection Steps (External Configuration Only)
+
+1. Create a dedicated **MyMark ProcureIQ** Supabase project (independent from MyMark ERP Ops, MyMark Edu Learn, and MyMark RevOps AI).
+2. Configure server environment variables:
+   - `DATABASE_PROVIDER=supabase`
+   - `POSTGRES_APP_ROLE=procureiq_app`
+   - `DATABASE_URL=postgresql://...`
+   - `SUPABASE_URL=https://<project-ref>.supabase.co`
+   - `SUPABASE_ANON_KEY=<anon-key>`
+   - `SUPABASE_SERVICE_ROLE_KEY=<service-role-key>`
+   - `SUPABASE_JWT_SECRET=<jwt-secret>` (or `SUPABASE_JWT_KEYS_JSON` / `SUPABASE_JWT_PUBLIC_KEY_PEM` + `SUPABASE_JWT_ISSUER`)
+3. Apply forward-only migrations `/supabase/migrations/0001_phase_f2_core_procurement_schema.sql` and `/supabase/migrations/0002_phase_f2_rls_and_storage_policies.sql`.
+4. Start the server and verify `GET /api/health` reports `status: "CONNECTED"`, `activeRepositoryImplementation: "PostgresPhaseF2RepositoryRegistry"`, `activeObjectStoreImplementation: "SupabasePrivateBinaryObjectStore"`, and `persistentStorageActive: true`.

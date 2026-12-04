@@ -30,6 +30,7 @@ import {
   executeSequentialApprovalSignoff,
   reconcileApprovalsWithFingerprint,
   createAuditLogEntry,
+  sha256Hex,
 } from '../../services/procurementEngine.ts';
 import {
   CommercialTerms,
@@ -56,6 +57,8 @@ import { executeTenantScopedTransaction } from '../database/postgresClient.ts';
 import {
   InMemoryPrivateBinaryObjectStore,
   PostgresPhaseF2RepositoryRegistry,
+  SupabasePrivateBinaryObjectStore,
+  validateOrganisationScopedObjectPath,
 } from '../repositories/postgresPhaseF2Repositories.ts';
 import {
   createPhaseF2RepositoryRegistry,
@@ -3499,6 +3502,7 @@ describe('Phase F.3 Runtime Integration & Supabase Readiness — Provider Select
       POSTGRES_APP_ROLE: 'procureiq_app',
       SUPABASE_URL: 'https://procureiq-dedicated.supabase.co',
       SUPABASE_ANON_KEY: 'supabase-anon-key-procureiq-2026',
+      SUPABASE_SERVICE_ROLE_KEY: 'supabase-service-role-secret-key-2026',
       DATABASE_URL:
         'postgresql://postgres.procureiq:ultra-secret-supabase-pw-99@aws-0-ap-south-1.pooler.supabase.com:6543/postgres',
     });
@@ -3518,17 +3522,22 @@ describe('Phase F.3 Runtime Integration & Supabase Readiness — Provider Select
     const port = (srv.address() as AddressInfo).port;
 
     try {
-      // 4a: /api/health reports UNREACHABLE and redacts connection URL credentials
+      // 4a: /api/health reports UNREACHABLE and redacts connection URL credentials and service-role key
       const healthRes = await fetch(`http://127.0.0.1:${port}/api/health`);
       assert.equal(healthRes.status, 200);
       const rawHealth = await healthRes.text();
       assert.equal(rawHealth.includes('ultra-secret-supabase-pw-99'), false);
+      assert.equal(rawHealth.includes('supabase-service-role-secret-key-2026'), false);
       const healthBody = JSON.parse(rawHealth) as SafeHealthResponse;
       assert.equal(healthBody.persistence.status, 'UNREACHABLE');
       assert.equal(healthBody.persistence.persistentStorageActive, false);
       assert.equal(
         healthBody.persistence.activeRepositoryImplementation,
         'PostgresPhaseF2RepositoryRegistry'
+      );
+      assert.equal(
+        healthBody.persistence.activeObjectStoreImplementation,
+        'SupabasePrivateBinaryObjectStore'
       );
 
       // 4b: Authenticated operational request against unreachable database returns 503 DATABASE_CONNECTION_FAILED with credentials redacted
@@ -3575,18 +3584,60 @@ describe('Phase F.3 Runtime Integration & Supabase Readiness — Provider Select
     const prevJwtSecret = process.env.SUPABASE_JWT_SECRET;
     process.env.SUPABASE_JWT_SECRET = jwtSecret;
 
+    const storageFiles = new Map<string, { bytes: Buffer; contentType: string }>();
+    const mockStorageFetch: typeof fetch = async (input, init) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const prefix = 'https://procureiq-dedicated.supabase.co/storage/v1/object/supplier-documents-vault/';
+      if (!urlStr.startsWith(prefix)) {
+        return new Response(JSON.stringify({ error: 'Invalid bucket URL' }), { status: 404 });
+      }
+      const objectKey = urlStr
+        .slice(prefix.length)
+        .split('/')
+        .map((s) => decodeURIComponent(s))
+        .join('/');
+
+      if (method === 'POST') {
+        if (storageFiles.has(objectKey)) {
+          return new Response(JSON.stringify({ error: 'Duplicate' }), { status: 409 });
+        }
+        const bodyBuf = Buffer.from((init?.body as Uint8Array) ?? []);
+        storageFiles.set(objectKey, {
+          bytes: bodyBuf,
+          contentType: 'text/csv',
+        });
+        return new Response(JSON.stringify({ Key: `supplier-documents-vault/${objectKey}` }), {
+          status: 200,
+        });
+      }
+      if (method === 'GET') {
+        const entry = storageFiles.get(objectKey);
+        if (!entry) {
+          return new Response(JSON.stringify({ error: 'Not found' }), { status: 404 });
+        }
+        return new Response(new Uint8Array(entry.bytes), { status: 200 });
+      }
+      return new Response(null, { status: 405 });
+    };
+
     const supabaseProdEnv = loadAndValidateEnv({
       NODE_ENV: 'production',
       DATABASE_PROVIDER: 'supabase',
       POSTGRES_APP_ROLE: 'procureiq_app',
       SUPABASE_URL: 'https://procureiq-dedicated.supabase.co',
       SUPABASE_ANON_KEY: 'supabase-anon-key-procureiq-2026',
+      SUPABASE_SERVICE_ROLE_KEY: 'supabase-service-role-secret-key-2026',
       DATABASE_URL:
         'postgresql://postgres.procureiq:secret-pw@aws-0-ap-south-1.pooler.supabase.com:6543/postgres',
     });
 
     const sharedPool = new StatefulMockPostgresPool();
-    const sharedObjectStore = new InMemoryPrivateBinaryObjectStore();
+    const sharedObjectStore = new SupabasePrivateBinaryObjectStore({
+      supabaseUrl: 'https://procureiq-dedicated.supabase.co',
+      serviceRoleKey: 'supabase-service-role-secret-key-2026',
+      fetchImpl: mockStorageFetch,
+    });
     const apiInstance = createApiApp({
       env: supabaseProdEnv,
       pgPool: sharedPool,
@@ -3671,6 +3722,16 @@ describe('Phase F.3 Runtime Integration & Supabase Readiness — Provider Select
       const createBody = (await createRes.json()) as { rfx: { id: string } };
       const rfxId = createBody.rfx.id;
 
+      // Provision Tenant A Auditor in public.users + public.organisation_memberships so database-backed membership verification recognizes them as an 'auditor'
+      await apiInstance.f2Repositories.organisations.provisionUserMembership({
+        orgId: 'ORG-SUPABASE-TENANT-A',
+        authSubject: 'USR-TENANT-A-AUDITOR',
+        email: 'auditor@tenant-a.procureiq.in',
+        fullName: 'Tenant A Auditor',
+        role: 'auditor',
+        isActive: true,
+      });
+
       const supRes = await fetch(
         `http://127.0.0.1:${port}/api/rfx/${rfxId}/suppliers`,
         {
@@ -3711,10 +3772,24 @@ describe('Phase F.3 Runtime Integration & Supabase Readiness — Provider Select
       assert.equal(docRes.status, 201);
       const docBody = (await docRes.json()) as {
         document: { id: string };
-        documentVersion: { id: string };
+        documentVersion: { id: string; storageObjectKey: string };
       };
+      assert.ok(
+        docBody.documentVersion.storageObjectKey.startsWith(
+          `supplier-documents-vault/ORG-SUPABASE-TENANT-A/${rfxId}/V-SUPA-1/v1_`
+        )
+      );
+      assert.equal(
+        storageFiles.has(
+          docBody.documentVersion.storageObjectKey.replace(
+            /^supplier-documents-vault\//,
+            ''
+          )
+        ),
+        true
+      );
 
-      // 5b: Read-only Auditor in Tenant A cannot mutate RFx or upload documents (403 READ_ONLY_ROLE_MUTATION_FORBIDDEN)
+      // 5b: Read-only Auditor in Tenant A cannot mutate RFx or upload documents (403 FORBIDDEN_ROLE)
       const auditorWriteRes = await fetch(
         `http://127.0.0.1:${port}/api/rfx/${rfxId}/documents`,
         {
@@ -3792,5 +3867,445 @@ describe('Phase F.3 Runtime Integration & Supabase Readiness — Provider Select
       autoCreatePoolFromEnv: true,
     });
     assert.ok(registry instanceof PostgresPhaseF2RepositoryRegistry);
+  });
+
+  it('7. Enforces persistent private Supabase Storage (supplier-documents-vault), blocks InMemoryPrivateBinaryObjectStore in production, validates org-scoped paths, verifies SHA-256 on upload/download, and rolls back PostgreSQL metadata if storage upload fails', async () => {
+    // 7a: Production startup with PostgreSQL configured but without SUPABASE_SERVICE_ROLE_KEY (which would fall back to InMemoryPrivateBinaryObjectStore) is rejected with 503 PRODUCTION_IN_MEMORY_STORAGE_FORBIDDEN
+    const prodEnvMissingStorageKey = loadAndValidateEnv({
+      NODE_ENV: 'production',
+      DATABASE_PROVIDER: 'supabase',
+      POSTGRES_APP_ROLE: 'procureiq_app',
+      SUPABASE_URL: 'https://procureiq-dedicated.supabase.co',
+      SUPABASE_ANON_KEY: 'supabase-anon-key-procureiq-2026',
+      SUPABASE_SERVICE_ROLE_KEY: '',
+      DATABASE_URL:
+        'postgresql://postgres.procureiq:secret-pw@aws-0-ap-south-1.pooler.supabase.com:6543/postgres',
+    });
+    const poolForGuard = new StatefulMockPostgresPool();
+    assert.throws(
+      () => {
+        createApiApp({
+          env: prodEnvMissingStorageKey,
+          pgPool: poolForGuard,
+        });
+      },
+      (err: { statusCode?: number; code?: string }) =>
+        err.statusCode === 503 &&
+        err.code === 'PRODUCTION_IN_MEMORY_STORAGE_FORBIDDEN'
+    );
+
+    // 7b: validateOrganisationScopedObjectPath blocks path traversal, cross-org prefixes, and malformed version segments
+    assert.throws(
+      () =>
+        validateOrganisationScopedObjectPath(
+          'ORG-ALPHA',
+          'ORG-ALPHA/../ORG-BETA/RFX-1/V-1/v1_quote.csv'
+        ),
+      (err: { statusCode?: number; code?: string }) =>
+        err.statusCode === 400 && err.code === 'INVALID_STORAGE_OBJECT_KEY'
+    );
+    assert.throws(
+      () =>
+        validateOrganisationScopedObjectPath(
+          'ORG-ALPHA',
+          'ORG-BETA/RFX-1/V-1/v1_quote.csv'
+        ),
+      (err: { statusCode?: number; code?: string }) =>
+        err.statusCode === 403 && err.code === 'CROSS_ORGANISATION_ACCESS_DENIED'
+    );
+    assert.throws(
+      () =>
+        validateOrganisationScopedObjectPath(
+          'ORG-ALPHA',
+          'ORG-ALPHA/RFX-1/V-1/unversioned_quote.csv'
+        ),
+      (err: { statusCode?: number; code?: string }) =>
+        err.statusCode === 400 && err.code === 'INVALID_STORAGE_OBJECT_KEY'
+    );
+
+    // 7c: SupabasePrivateBinaryObjectStore verifies SHA-256 before upload, sets x-upsert: false on private bucket supplier-documents-vault, rejects immutable overwrite (409 -> 403 DOCUMENT_VERSION_IMMUTABLE), and rejects corrupted download bytes (500 DOCUMENT_INTEGRITY_VERIFICATION_FAILED)
+    const bucketObjects = new Map<string, Buffer>();
+    let corruptOnNextDownload = false;
+    let failNextUploadWith503 = false;
+    const secretServiceKey = 'sbp_service_role_ultra_secret_token_999';
+
+    const mockSupabaseStorageFetch: typeof fetch = async (input, init) => {
+      const urlStr =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get('apikey'), secretServiceKey);
+      assert.equal(headers.get('Authorization'), `Bearer ${secretServiceKey}`);
+
+      const uploadPrefix =
+        'https://procureiq-dedicated.supabase.co/storage/v1/object/supplier-documents-vault/';
+      const downloadPrefix =
+        'https://procureiq-dedicated.supabase.co/storage/v1/object/authenticated/supplier-documents-vault/';
+      const matchedPrefix =
+        method === 'GET' && urlStr.startsWith(downloadPrefix)
+          ? downloadPrefix
+          : urlStr.startsWith(uploadPrefix)
+            ? uploadPrefix
+            : null;
+      assert.ok(
+        matchedPrefix !== null,
+        `Storage request must target private bucket supplier-documents-vault, got ${urlStr}`
+      );
+      const objectKey = urlStr
+        .slice(matchedPrefix.length)
+        .split('/')
+        .map((s) => decodeURIComponent(s))
+        .join('/');
+
+      if (method === 'POST') {
+        assert.equal(headers.get('x-upsert'), 'false');
+        if (failNextUploadWith503) {
+          return new Response(
+            JSON.stringify({
+              error: `Storage upstream failure with token ${secretServiceKey}`,
+            }),
+            { status: 503 }
+          );
+        }
+        if (bucketObjects.has(objectKey)) {
+          return new Response(JSON.stringify({ error: 'The resource already exists' }), {
+            status: 409,
+          });
+        }
+        const buf = Buffer.from((init?.body as Uint8Array) ?? []);
+        bucketObjects.set(objectKey, buf);
+        return new Response(
+          JSON.stringify({ Key: `supplier-documents-vault/${objectKey}` }),
+          { status: 200 }
+        );
+      }
+
+      if (method === 'GET') {
+        const stored = bucketObjects.get(objectKey);
+        if (!stored) {
+          return new Response(JSON.stringify({ error: 'Object not found' }), {
+            status: 404,
+          });
+        }
+        const payload = corruptOnNextDownload
+          ? Buffer.from('CORRUPTED_BYTES_IN_TRANSIT', 'utf8')
+          : stored;
+        return new Response(new Uint8Array(payload), { status: 200 });
+      }
+
+      return new Response(null, { status: 405 });
+    };
+
+    const supabaseStore = new SupabasePrivateBinaryObjectStore({
+      supabaseUrl: 'https://procureiq-dedicated.supabase.co',
+      serviceRoleKey: secretServiceKey,
+      fetchImpl: mockSupabaseStorageFetch,
+    });
+    assert.equal(supabaseStore.getBucketName(), 'supplier-documents-vault');
+
+    const ctxAlpha: RequestIsolationContext = {
+      orgId: 'ORG-STORAGE-ALPHA',
+      environmentScope: 'operational',
+      actorIdentity: 'A. Sharma',
+      actorRole: 'category_buyer',
+      identityResolutionMode: 'trusted_server_session',
+      simulationNotice: 'Storage test context',
+    };
+    const ctxBeta: RequestIsolationContext = {
+      ...ctxAlpha,
+      orgId: 'ORG-STORAGE-BETA',
+    };
+
+    const csvBytes = Buffer.from('item_id,unit_price\nITEM-1,42.50\n', 'utf8');
+    const csvUint8 = new Uint8Array(csvBytes);
+    const csvSha256 = sha256Hex(csvBytes.toString('hex'));
+    const objectKey = 'ORG-STORAGE-ALPHA/RFX-101/V-SUP-1/v1_quote.csv';
+
+    // SHA-256 mismatch before upload -> 422 DOCUMENT_HASH_MISMATCH
+    await assert.rejects(
+      async () => {
+        await supabaseStore.putObject(
+          ctxAlpha,
+          objectKey,
+          csvUint8,
+          '0'.repeat(64)
+        );
+      },
+      (err: { statusCode?: number; code?: string }) =>
+        err.statusCode === 422 && err.code === 'DOCUMENT_HASH_MISMATCH'
+    );
+
+    // Valid upload succeeds
+    await supabaseStore.putObject(ctxAlpha, objectKey, csvUint8, csvSha256);
+
+    // Attempting to overwrite existing immutable version -> 403 DOCUMENT_VERSION_IMMUTABLE
+    await assert.rejects(
+      async () => {
+        await supabaseStore.putObject(ctxAlpha, objectKey, csvUint8, csvSha256);
+      },
+      (err: { statusCode?: number; code?: string }) =>
+        err.statusCode === 403 && err.code === 'DOCUMENT_VERSION_IMMUTABLE'
+    );
+
+    // Cross-tenant download attempt -> 403 CROSS_ORGANISATION_ACCESS_DENIED
+    await assert.rejects(
+      async () => {
+        await supabaseStore.getObject(ctxBeta, objectKey, csvSha256);
+      },
+      (err: { statusCode?: number; code?: string }) =>
+        err.statusCode === 403 && err.code === 'CROSS_ORGANISATION_ACCESS_DENIED'
+    );
+
+    // Valid tenant download verifies SHA-256 and returns exact bytes
+    const downloaded = await supabaseStore.getObject(ctxAlpha, objectKey, csvSha256);
+    assert.ok(downloaded);
+    assert.equal(Buffer.from(downloaded).toString('utf8'), csvBytes.toString('utf8'));
+
+    // Corrupted download fails SHA-256 integrity check -> 500 DOCUMENT_INTEGRITY_VERIFICATION_FAILED
+    corruptOnNextDownload = true;
+    await assert.rejects(
+      async () => {
+        await supabaseStore.getObject(ctxAlpha, objectKey, csvSha256);
+      },
+      (err: { statusCode?: number; code?: string }) =>
+        err.statusCode === 500 &&
+        err.code === 'DOCUMENT_INTEGRITY_VERIFICATION_FAILED'
+    );
+    corruptOnNextDownload = false;
+
+    // 7d: Transactional metadata + binary storage atomicity: if Supabase Storage fails during saveDocumentAndVersion, PostgreSQL transaction rolls back completely and redacts SUPABASE_SERVICE_ROLE_KEY
+    const txPool = new StatefulMockPostgresPool();
+    const pgRegistry = new PostgresPhaseF2RepositoryRegistry(txPool, {
+      appRole: 'procureiq_app',
+      objectStore: supabaseStore,
+      disallowInMemoryObjectStore: true,
+    });
+
+    await pgRegistry.organisations.ensureOrganisation(ctxAlpha);
+    const nowIso = new Date().toISOString();
+    const docsBefore = txPool.getTableCount('supplier_documents');
+    const versionsBefore = txPool.getTableCount('supplier_document_versions');
+
+    failNextUploadWith503 = true;
+    await assert.rejects(
+      async () => {
+        await pgRegistry.documentVault.saveDocumentAndVersion(
+          ctxAlpha,
+          {
+            id: 'DOC-ATOM-1',
+            orgId: ctxAlpha.orgId,
+            rfxId: 'RFX-ATOM-1',
+            supplierId: 'V-ATOM-1',
+            environmentScope: 'operational',
+            canonicalFileName: 'Atomic_Failure_Quote.csv',
+            documentFormat: 'CSV (text/csv)',
+            latestVersionNumber: 1,
+            isSynthetic: false,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          },
+          {
+            id: 'DOCVER-ATOM-1-V1',
+            orgId: ctxAlpha.orgId,
+            documentId: 'DOC-ATOM-1',
+            rfxId: 'RFX-ATOM-1',
+            supplierId: 'V-ATOM-1',
+            versionNumber: 1,
+            fileName: 'Atomic_Failure_Quote.csv',
+            mimeType: 'text/csv',
+            byteLength: csvUint8.byteLength,
+            sha256ContentHash: csvSha256,
+            storageBucket: 'supplier-documents-vault',
+            storageObjectKey:
+              'supplier-documents-vault/ORG-STORAGE-ALPHA/RFX-ATOM-1/V-ATOM-1/v1_Atomic_Failure_Quote.csv',
+            uploadedByActor: ctxAlpha.actorIdentity,
+            uploadedAt: nowIso,
+          },
+          csvUint8
+        );
+      },
+      (err: { statusCode?: number; code?: string; message?: string }) => {
+        assert.equal(err.statusCode, 503);
+        assert.equal(err.code, 'DOCUMENT_STORAGE_WRITE_FAILED');
+        assert.equal(Boolean(err.message?.includes(secretServiceKey)), false);
+        return true;
+      }
+    );
+    failNextUploadWith503 = false;
+
+    // Confirm zero orphaned metadata rows in PostgreSQL after storage failure
+    assert.equal(txPool.getTableCount('supplier_documents'), docsBefore);
+    assert.equal(txPool.getTableCount('supplier_document_versions'), versionsBefore);
+  });
+
+  it('8. Enforces database-backed organisation membership & role verification (public.users + public.organisation_memberships) and blocks unprovisioned users, deactivated accounts, and JWT role escalation', async () => {
+    const jwtSecret = 'f3-db-membership-verification-jwt-secret-2026';
+    const prevJwtSecret = process.env.SUPABASE_JWT_SECRET;
+    process.env.SUPABASE_JWT_SECRET = jwtSecret;
+
+    const prodEnv = loadAndValidateEnv({
+      NODE_ENV: 'production',
+      DATABASE_PROVIDER: 'supabase',
+      POSTGRES_APP_ROLE: 'procureiq_app',
+      SUPABASE_URL: 'https://procureiq-dedicated.supabase.co',
+      SUPABASE_ANON_KEY: 'supabase-anon-key-procureiq-2026',
+      SUPABASE_SERVICE_ROLE_KEY: 'supabase-service-role-secret-key-2026',
+      DATABASE_URL:
+        'postgresql://postgres.procureiq:secret-pw@aws-0-ap-south-1.pooler.supabase.com:6543/postgres',
+    });
+
+    const pool = new StatefulMockPostgresPool();
+    const apiInstance = createApiApp({
+      env: prodEnv,
+      pgPool: pool,
+    });
+
+    const srv = http.createServer(apiInstance.app);
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const port = (srv.address() as AddressInfo).port;
+
+    try {
+      const nowSec = Math.floor(Date.now() / 1000);
+
+      // Seed organisation ORG-DB-TRUST with three database-backed users:
+      // 1) USR-DB-HEAD -> procurement_head (active)
+      // 2) USR-DB-AUDITOR -> auditor (active)
+      // 3) USR-DB-SUSPENDED -> category_buyer (is_active = false)
+      await apiInstance.f2Repositories.organisations.provisionUserMembership({
+        orgId: 'ORG-DB-TRUST',
+        authSubject: 'USR-DB-HEAD',
+        email: 'head@dbtrust.procureiq.in',
+        fullName: 'Priya Nair',
+        role: 'procurement_head',
+        isActive: true,
+      });
+      await apiInstance.f2Repositories.organisations.provisionUserMembership({
+        orgId: 'ORG-DB-TRUST',
+        authSubject: 'USR-DB-AUDITOR',
+        email: 'auditor@dbtrust.procureiq.in',
+        fullName: 'Rohan Mehta',
+        role: 'auditor',
+        isActive: true,
+      });
+      await apiInstance.f2Repositories.organisations.provisionUserMembership({
+        orgId: 'ORG-DB-TRUST',
+        authSubject: 'USR-DB-SUSPENDED',
+        email: 'suspended@dbtrust.procureiq.in',
+        fullName: 'Suspended Buyer',
+        role: 'category_buyer',
+        isActive: false,
+      });
+
+      // 8a: Cryptographically valid JWT for an unprovisioned user attempting to access existing organisation ORG-DB-TRUST -> 403 ORG_MEMBERSHIP_NOT_FOUND
+      const unprovisionedUserToken = signHs256JwtToken(
+        {
+          sub: 'USR-INTRUDER-NOT-IN-DB',
+          role: 'authenticated',
+          aud: 'authenticated',
+          exp: nowSec + 3600,
+          app_metadata: {
+            org_id: 'ORG-DB-TRUST',
+            procureiq_role: 'category_buyer',
+          },
+        },
+        jwtSecret
+      );
+      const intruderRes = await fetch(`http://127.0.0.1:${port}/api/context`, {
+        headers: { Authorization: `Bearer ${unprovisionedUserToken}` },
+      });
+      assert.equal(intruderRes.status, 403);
+      const intruderBody = (await intruderRes.json()) as {
+        error: { code: string };
+      };
+      assert.equal(intruderBody.error.code, 'ORG_MEMBERSHIP_NOT_FOUND');
+
+      // 8b: Cryptographically valid JWT for a deactivated user (is_active = false in public.users) -> 403 USER_ACCOUNT_INACTIVE
+      const suspendedUserToken = signHs256JwtToken(
+        {
+          sub: 'USR-DB-SUSPENDED',
+          role: 'authenticated',
+          aud: 'authenticated',
+          exp: nowSec + 3600,
+          app_metadata: {
+            org_id: 'ORG-DB-TRUST',
+            procureiq_role: 'category_buyer',
+          },
+        },
+        jwtSecret
+      );
+      const suspendedRes = await fetch(`http://127.0.0.1:${port}/api/context`, {
+        headers: { Authorization: `Bearer ${suspendedUserToken}` },
+      });
+      assert.equal(suspendedRes.status, 403);
+      const suspendedBody = (await suspendedRes.json()) as {
+        error: { code: string };
+      };
+      assert.equal(suspendedBody.error.code, 'USER_ACCOUNT_INACTIVE');
+
+      // 8c: Cryptographically valid JWT where user's JWT claim says 'procurement_head' but database membership in public.organisation_memberships is 'auditor' -> 403 ROLE_ESCALATION_FORBIDDEN
+      const escalatedRoleToken = signHs256JwtToken(
+        {
+          sub: 'USR-DB-AUDITOR',
+          role: 'authenticated',
+          aud: 'authenticated',
+          exp: nowSec + 3600,
+          app_metadata: {
+            org_id: 'ORG-DB-TRUST',
+            procureiq_role: 'procurement_head',
+          },
+        },
+        jwtSecret
+      );
+      const escalatedRes = await fetch(`http://127.0.0.1:${port}/api/context`, {
+        headers: { Authorization: `Bearer ${escalatedRoleToken}` },
+      });
+      assert.equal(escalatedRes.status, 403);
+      const escalatedBody = (await escalatedRes.json()) as {
+        error: { code: string };
+      };
+      assert.equal(escalatedBody.error.code, 'ROLE_ESCALATION_FORBIDDEN');
+
+      // 8d: Cryptographically valid Supabase JWT containing ONLY 'sub' (no org_id or procureiq_role claims in the token) resolves orgId ('ORG-DB-TRUST') and actorRole ('procurement_head') directly from public.organisation_memberships
+      const subOnlyToken = signHs256JwtToken(
+        {
+          sub: 'USR-DB-HEAD',
+          role: 'authenticated',
+          aud: 'authenticated',
+          exp: nowSec + 3600,
+        },
+        jwtSecret
+      );
+      const dbResolvedRes = await fetch(`http://127.0.0.1:${port}/api/context`, {
+        headers: { Authorization: `Bearer ${subOnlyToken}` },
+      });
+      assert.equal(dbResolvedRes.status, 200);
+      const dbResolvedBody = (await dbResolvedRes.json()) as {
+        organisation: { id: string };
+        currentUser: {
+          actorIdentity: string;
+          role: string;
+          membershipVerifiedFromDatabase: boolean;
+        };
+      };
+      assert.equal(dbResolvedBody.organisation.id, 'ORG-DB-TRUST');
+      assert.equal(dbResolvedBody.currentUser.role, 'procurement_head');
+      assert.equal(dbResolvedBody.currentUser.actorIdentity, 'Priya Nair');
+      assert.equal(
+        dbResolvedBody.currentUser.membershipVerifiedFromDatabase,
+        true
+      );
+    } finally {
+      if (prevJwtSecret === undefined) {
+        delete process.env.SUPABASE_JWT_SECRET;
+      } else {
+        process.env.SUPABASE_JWT_SECRET = prevJwtSecret;
+      }
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await apiInstance.close();
+    }
   });
 });

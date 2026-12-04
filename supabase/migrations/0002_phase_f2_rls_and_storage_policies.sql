@@ -83,10 +83,27 @@ AS $$
   );
 $$;
 
+CREATE OR REPLACE FUNCTION public.is_org_unbootstrapped(
+  target_org_id TEXT
+)
+RETURNS BOOLEAN
+LANGUAGE sql
+SECURITY DEFINER
+STABLE
+SET search_path = public
+AS $$
+  SELECT NOT EXISTS (
+    SELECT 1
+    FROM public.organisation_memberships om
+    WHERE om.org_id = target_org_id
+  );
+$$;
+
 -- Harden SECURITY DEFINER functions & least-privilege grants for procureiq_app
 REVOKE ALL ON FUNCTION public.current_auth_user_id() FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.current_user_org_ids() FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.user_has_org_role(TEXT, public.procurement_role[]) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.is_org_unbootstrapped(TEXT) FROM PUBLIC;
 
 GRANT USAGE ON SCHEMA public TO procureiq_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO procureiq_app;
@@ -95,6 +112,7 @@ REVOKE UPDATE, DELETE ON public.supplier_document_versions FROM procureiq_app;
 GRANT EXECUTE ON FUNCTION public.current_auth_user_id() TO procureiq_app;
 GRANT EXECUTE ON FUNCTION public.current_user_org_ids() TO procureiq_app;
 GRANT EXECUTE ON FUNCTION public.user_has_org_role(TEXT, public.procurement_role[]) TO procureiq_app;
+GRANT EXECUTE ON FUNCTION public.is_org_unbootstrapped(TEXT) TO procureiq_app;
 
 DO $$
 BEGIN
@@ -102,11 +120,13 @@ BEGIN
     GRANT EXECUTE ON FUNCTION public.current_auth_user_id() TO authenticated;
     GRANT EXECUTE ON FUNCTION public.current_user_org_ids() TO authenticated;
     GRANT EXECUTE ON FUNCTION public.user_has_org_role(TEXT, public.procurement_role[]) TO authenticated;
+    GRANT EXECUTE ON FUNCTION public.is_org_unbootstrapped(TEXT) TO authenticated;
   END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
     GRANT EXECUTE ON FUNCTION public.current_auth_user_id() TO service_role;
     GRANT EXECUTE ON FUNCTION public.current_user_org_ids() TO service_role;
     GRANT EXECUTE ON FUNCTION public.user_has_org_role(TEXT, public.procurement_role[]) TO service_role;
+    GRANT EXECUTE ON FUNCTION public.is_org_unbootstrapped(TEXT) TO service_role;
   END IF;
 END $$;
 
@@ -195,17 +215,22 @@ ALTER TABLE public.audit_events FORCE ROW LEVEL SECURITY;
 -- 3. Tenant-Scoped SELECT & Role-Gated Mutation Policies
 -- ----------------------------------------------------------------------------
 
--- Organisations: members can read their own organisation; verified transaction context can bootstrap org; procurement_head or active member can update org metadata
+-- Organisations: members can read their own organisation; initial 0-member tenant bootstrap is permitted within verified transaction context; procurement_head can update org metadata
 CREATE POLICY p_organisations_select ON public.organisations
   FOR SELECT USING (
     id IN (SELECT public.current_user_org_ids())
-    OR id = NULLIF(current_setting('procureiq.org_id', true), '')
+    OR (
+      public.current_auth_user_id() IS NOT NULL
+      AND id = NULLIF(current_setting('procureiq.org_id', true), '')
+      AND public.is_org_unbootstrapped(id)
+    )
   );
 
 CREATE POLICY p_organisations_insert ON public.organisations
   FOR INSERT WITH CHECK (
     public.current_auth_user_id() IS NOT NULL
     AND id = NULLIF(current_setting('procureiq.org_id', true), '')
+    AND public.is_org_unbootstrapped(id)
   );
 
 CREATE POLICY p_organisations_update ON public.organisations
@@ -217,6 +242,7 @@ CREATE POLICY p_organisations_update ON public.organisations
     OR (
       public.current_auth_user_id() IS NOT NULL
       AND id = NULLIF(current_setting('procureiq.org_id', true), '')
+      AND public.is_org_unbootstrapped(id)
     )
   )
   WITH CHECK (
@@ -227,10 +253,11 @@ CREATE POLICY p_organisations_update ON public.organisations
     OR (
       public.current_auth_user_id() IS NOT NULL
       AND id = NULLIF(current_setting('procureiq.org_id', true), '')
+      AND public.is_org_unbootstrapped(id)
     )
   );
 
--- Organisation memberships: members can read memberships in their org; procurement_head can manage memberships, or verified user can bootstrap their own verified session membership
+-- Organisation memberships: members can read memberships in their org; procurement_head can manage memberships, or verified user can bootstrap the initial membership of a 0-member organisation
 CREATE POLICY p_org_memberships_select ON public.organisation_memberships
   FOR SELECT USING (org_id IN (SELECT public.current_user_org_ids()));
 
@@ -244,6 +271,7 @@ CREATE POLICY p_org_memberships_mutate ON public.organisation_memberships
       user_id = public.current_auth_user_id()
       AND org_id = NULLIF(current_setting('procureiq.org_id', true), '')
       AND role::text = NULLIF(current_setting('procureiq.user_role', true), '')
+      AND public.is_org_unbootstrapped(org_id)
     )
   )
   WITH CHECK (
@@ -255,6 +283,7 @@ CREATE POLICY p_org_memberships_mutate ON public.organisation_memberships
       user_id = public.current_auth_user_id()
       AND org_id = NULLIF(current_setting('procureiq.org_id', true), '')
       AND role::text = NULLIF(current_setting('procureiq.user_role', true), '')
+      AND public.is_org_unbootstrapped(org_id)
     )
   );
 

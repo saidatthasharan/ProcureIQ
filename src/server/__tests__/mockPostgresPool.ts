@@ -252,21 +252,26 @@ export class StatefulMockPostgresPool implements IPostgresPool {
 
         // 6. users & organisation_memberships
         if (/^INSERT INTO public\.users/i.test(sql)) {
-          const [
-            id,
-            auth_user_id,
-            email,
-            full_name,
-            default_role,
-            created_at,
-            updated_at,
-          ] = params;
+          const hasExplicitIsActive = params.length === 8;
+          const id = params[0];
+          const auth_user_id = params[1];
+          const email = params[2];
+          const full_name = params[3];
+          const default_role = params[4];
+          const is_active = hasExplicitIsActive ? Boolean(params[5]) : true;
+          const created_at = hasExplicitIsActive ? params[6] : params[5];
+          const updated_at = hasExplicitIsActive ? params[7] : params[6];
+
           const existing = store.users.find(
             (u) => u.auth_user_id === auth_user_id
           );
           if (existing) {
+            existing.email = email;
             existing.full_name = full_name;
             existing.default_role = default_role;
+            if (hasExplicitIsActive) {
+              existing.is_active = is_active;
+            }
             existing.updated_at = updated_at;
             return {
               rows: [{ id: existing.id } as unknown as TRow],
@@ -279,12 +284,17 @@ export class StatefulMockPostgresPool implements IPostgresPool {
             email,
             full_name,
             default_role,
-            is_active: true,
+            is_active,
             created_at,
             updated_at,
           };
           store.users.push(row);
           return { rows: [{ id: row.id } as unknown as TRow], rowCount: 1 };
+        }
+        if (/FROM public\.users WHERE auth_user_id = \$1/i.test(sql)) {
+          const authUserId = params[0];
+          const rows = store.users.filter((u) => u.auth_user_id === authUserId);
+          return { rows: rows as unknown as TRow[], rowCount: rows.length };
         }
         if (/^INSERT INTO public\.organisation_memberships/i.test(sql)) {
           const [org_id, user_id, role, created_at] = params;
@@ -304,6 +314,43 @@ export class StatefulMockPostgresPool implements IPostgresPool {
             });
           }
           return { rows: [], rowCount: 1 };
+        }
+        if (
+          /FROM public\.organisation_memberships om JOIN public\.users u ON u\.id = om\.user_id WHERE u\.auth_user_id = \$1/i.test(
+            sql
+          )
+        ) {
+          const authUserId = params[0];
+          const u = store.users.find((usr) => usr.auth_user_id === authUserId);
+          if (!u) {
+            return { rows: [], rowCount: 0 };
+          }
+          const rows = store.organisation_memberships
+            .filter((m) => m.user_id === u.id)
+            .map((m) => ({
+              user_id: m.user_id,
+              org_id: m.org_id,
+              email: u.email,
+              full_name: u.full_name,
+              role: m.role,
+              is_active: u.is_active,
+              created_at: m.created_at,
+            }));
+          return { rows: rows as unknown as TRow[], rowCount: rows.length };
+        }
+        if (
+          /SELECT COUNT\(\*\)::int AS cnt FROM public\.organisation_memberships WHERE org_id = \$1/i.test(
+            sql
+          )
+        ) {
+          const orgId = params[0];
+          const cnt = store.organisation_memberships.filter(
+            (m) => m.org_id === orgId
+          ).length;
+          return {
+            rows: [{ cnt } as unknown as TRow],
+            rowCount: 1,
+          };
         }
         if (/FROM public\.organisation_memberships om JOIN public\.users u/i.test(sql)) {
           const orgId = params[0];

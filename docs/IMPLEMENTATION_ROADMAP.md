@@ -1,12 +1,13 @@
-# ProcureIQ — Implementation Roadmap & Phase F.3 Cutover Plan
+# MyMark ProcureIQ — Implementation Roadmap & Live Supabase Connection Plan
 
-**Last Updated:** 2026-12-03  
-**Reconciled GitHub Main Commit:** `3c069a5520a5fd51fb42ea915e901ff8770b4104` (`3c069a5`)  
-**Current Milestone:** Phase F.3 Remediation & Acceptance Gate Complete (`READY WITH BLOCKERS` — 40 / 40 automated tests passing; awaiting dedicated ProcureIQ Supabase credentials)
+**Last Updated:** 2026-12-04  
+**Product Identity:** **MyMark ProcureIQ** *(Independent enterprise procurement intelligence product within the MyMark ecosystem)*  
+**Latest Verified GitHub Commit:** `25fab3f0408529b0d2a2f2ee89dbcfe6f47383b9` (`25fab3f`)  
+**Current Milestone:** Final Pre-Supabase Readiness Remediation Complete (**`READY FOR SUPABASE CONNECTION`** — `52 / 52` automated tests passing across 11 suites)
 
 ---
 
-## Milestone Status & Reconciled Test Baseline
+## 1. Milestone Status & Reconciled Test Baseline (`52 / 52` Passing)
 
 | Phase | Milestone Name | Status | Reconciled Test Suite Count (`src/server/__tests__/backend.test.ts`) |
 | :--- | :--- | :--- | :--- |
@@ -14,26 +15,25 @@
 | **Release 1** | Core Deterministic Procurement Engine & Sequential Approvals | **COMPLETED** | 11 / 11 tests passing (Suite 5) |
 | **Release 2** | Integrated Procurement Sandbox, 6 Scenarios & 6 Logical Boundaries | **COMPLETED** | 6 / 6 tests passing (Suite 6) |
 | **Release 3** | UI/UX Modernisation, 6-Format Document Pipeline, 10-Domain Factory & 5-Stage RAG | **COMPLETED** | 5 / 5 tests passing (Suite 7) |
-| **Phase F.2** | 26-Table PostgreSQL/RLS Migrations & 10 Operational API Workflows | **COMPLETED (In-Memory Runtime + Static SQL Migrations)** | 4 / 4 tests passing (Suite 8) |
-| **Phase F.3 Prep & Remediation** | Multi-Alg JWT (`HS256`/`RS256`/`ES256`) + `kid` Rotation, Storage MIME/Size/Immutability Guards & 4-State Persistence Truth Table | **COMPLETED (`READY WITH BLOCKERS`)** | 6 / 6 tests passing (Suite 9) — **40 / 40 Total** |
-| **Phase F.3 Live Cutover** | Live Supabase Auth & Persistent PostgreSQL + Storage Cutover | **BLOCKED ON CREDENTIALS (`BLK-F3-01`)** | 0 live DB tests executed — pending dedicated ProcureIQ Supabase project |
+| **Phase F.2** | 26-Table PostgreSQL/RLS Migrations & 10 Operational API Workflows | **COMPLETED** | 4 / 4 tests passing (Suite 8) |
+| **Phase F.3 Security & Auth Remediation** | Multi-Alg JWT (`HS256`/`RS256`/`ES256`) + `kid` Rotation, Storage MIME/Size/Immutability Guards & 4-State Persistence Truth Table | **COMPLETED** | 6 / 6 tests passing (Suite 9) |
+| **Phase F.3 PostgreSQL & Private Storage Runtime** | `PostgresPhaseF2RepositoryRegistry` (All 6 Repositories), `SupabasePrivateBinaryObjectStore` (`supplier-documents-vault`), DB-Backed Membership Verification & Fail-Closed Production Guards | **COMPLETED (`READY FOR SUPABASE CONNECTION`)** | 12 / 12 tests passing (Suites 10–11, including 1 conditional live PostgreSQL gate) — **52 / 52 Total** |
+| **Phase F.3 Live Supabase Connection** | Connect Dedicated MyMark ProcureIQ Supabase Project & Run Live Integration Verification | **READY TO EXECUTE** | 0 live external DB / Storage tests executed prior to credential connection |
 
 ---
 
-## Phase F.3 Live Cutover Execution Plan (Upon Owner Credential Authorization)
+## 2. Live Supabase Project Connection Checklist
 
-Once the project owner provides dedicated ProcureIQ Supabase credentials (`SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_JWT_SECRET` or `SUPABASE_JWT_KEYS_JSON` + `SUPABASE_JWT_ISSUER`, and `DATABASE_URL`), execute the following four steps:
+When the dedicated **MyMark ProcureIQ** Supabase project is created, execute the following steps:
 
 ### Step 1 — Apply Forward-Only SQL Migrations (`0001` & `0002`)
-1. Execute `/supabase/migrations/0001_phase_f2_core_procurement_schema.sql` and `/supabase/migrations/0002_phase_f2_rls_and_storage_policies.sql` against the dedicated ProcureIQ PostgreSQL database.
-2. Verify all 26 tables, composite `(..., org_id)` foreign keys, immutability triggers (`trg_audit_events_immutable`, `trg_supplier_doc_versions_immutable`), 50 RLS policies, and private storage bucket `supplier-documents-vault` in `information_schema` and `pg_policies`.
+1. Run `/supabase/migrations/0001_phase_f2_core_procurement_schema.sql` and `/supabase/migrations/0002_phase_f2_rls_and_storage_policies.sql` against the dedicated MyMark ProcureIQ Supabase PostgreSQL database.
+2. Confirm all 26 tables, composite `(..., org_id)` foreign keys, non-superuser role `procureiq_app`, immutability triggers (`trg_audit_events_immutable`, `trg_supplier_doc_versions_immutable`), 50 RLS policies, and private bucket `supplier-documents-vault` (`public = FALSE`) are deployed.
 
-### Step 2 — Bind `PostgresPhaseF2RepositoryRegistry`
-1. Implement PostgreSQL-backed repositories conforming to `IPhaseF2RepositoryRegistry` (`src/server/repositories/f2ProcurementRepositories.ts`) and bind `SupabasePostgresAdapter` with `{ postgresRepositoryBound: true, readWriteVerified: true }` once startup read/write verification succeeds.
-2. Verify `GET /api/health` transitions cleanly from State 1 (`NOT_CONFIGURED` / `in_memory_ephemeral`) to State 4 (`CONNECTED` / `supabase_postgres_persistent`).
+### Step 2 — Configure Server Environment Variables
+1. Set `DATABASE_PROVIDER=supabase`, `POSTGRES_APP_ROLE=procureiq_app`, `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, and `SUPABASE_JWT_SECRET` (or `SUPABASE_JWT_KEYS_JSON` + `SUPABASE_JWT_ISSUER`).
+2. Start the server in production mode (`NODE_ENV=production`). `createApiApp()` automatically binds `PostgresPhaseF2RepositoryRegistry` and `SupabasePrivateBinaryObjectStore`.
 
-### Step 3 — Connect Live Database Membership Verification to `SupabaseJwtSessionIdentityResolver`
-1. After cryptographic JWT verification (`verifySupabaseJwtToken` with `HS256`/`RS256`/`ES256` and `kid` key rotation), query `public.organisation_memberships` for `user_id = sub` to confirm active organisation membership and role in PostgreSQL.
-
-### Step 4 — Execute Live PostgreSQL & Supabase Storage Integration Suite
-1. Run end-to-end live database tests verifying process-restart persistence, PostgreSQL RLS enforcement under tenant-scoped JWTs, transactional 3-stage award approvals (`SELECT ... FOR UPDATE`), and private document upload/download against `supplier-documents-vault`.
+### Step 3 — Verify Live Health & Execute Live Integration Gate
+1. Query `GET /api/health` and confirm State 4 (`status: "CONNECTED"`, `schemaVerified: true`, ` verifiedTablesCount: 26`, `readWriteVerified: true`, `postgresRepositoryBound: true`, `activeRepositoryImplementation: "PostgresPhaseF2RepositoryRegistry"`, `activeObjectStoreImplementation: "SupabasePrivateBinaryObjectStore"`, `persistentStorageActive: true`).
+2. Run `LIVE_POSTGRES_TEST_URL="$DATABASE_URL" npm test` to execute the live Supabase PostgreSQL integration gate alongside the 52 automated tests.

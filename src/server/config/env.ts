@@ -45,6 +45,7 @@ export interface ServerEnvConfig {
     configured: boolean;
     url: string | null;
     anonKey: string | null;
+    serviceRoleKey: string | null;
     serviceRoleKeyConfigured: boolean;
     databaseUrlConfigured: boolean;
   };
@@ -399,6 +400,7 @@ export function loadAndValidateEnv(rawEnv: NodeJS.ProcessEnv = process.env): Ser
       configured: supabaseConfigured,
       url: hasValidSupabaseUrl ? rawSupabaseUrl!.trim() : null,
       anonKey: hasSupabaseAnonKey ? rawSupabaseAnonKey!.trim() : null,
+      serviceRoleKey: hasServiceRoleKey ? rawSupabaseServiceKey!.trim() : null,
       serviceRoleKeyConfigured: hasServiceRoleKey,
       databaseUrlConfigured: Boolean(validDatabaseUrl),
     },

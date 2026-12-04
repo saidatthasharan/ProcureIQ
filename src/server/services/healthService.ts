@@ -1,5 +1,6 @@
 import { DatabaseProvider, ServerEnvConfig, EnvValidationIssue } from '../config/env.ts';
 import {
+  ActiveObjectStoreImplementation,
   ActiveRepositoryImplementation,
   DatabaseHealthReport,
 } from '../database/supabaseAdapter.ts';
@@ -21,6 +22,7 @@ export interface SafeHealthResponse {
     readWriteVerified?: boolean;
     postgresRepositoryBound?: boolean;
     activeRepositoryImplementation?: ActiveRepositoryImplementation;
+    activeObjectStoreImplementation?: ActiveObjectStoreImplementation;
     persistentStorageActive: boolean;
     activeStorageEngine?:
       | 'in_memory_ephemeral'
@@ -85,6 +87,11 @@ export class HealthService {
           (dbHealth.postgresRepositoryBound
             ? 'PostgresPhaseF2RepositoryRegistry'
             : 'InMemoryPhaseF2RepositoryRegistry'),
+        activeObjectStoreImplementation:
+          dbHealth.activeObjectStoreImplementation ??
+          (this.env.supabase.url && this.env.supabase.serviceRoleKeyConfigured
+            ? 'SupabasePrivateBinaryObjectStore'
+            : 'InMemoryPrivateBinaryObjectStore'),
         persistentStorageActive: dbHealth.persistentStorageActive,
         activeStorageEngine: dbHealth.activeStorageEngine ?? 'in_memory_ephemeral',
         mode: dbHealth.mode,

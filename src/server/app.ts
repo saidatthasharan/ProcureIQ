@@ -82,6 +82,9 @@ export function createApiApp(options: CreateAppOptions = {}): {
   const boundPool =
     options.pgPool ??
     (isPostgresBound ? f2Repositories.getPool() : undefined);
+  const activeObjectStoreImplementation = isPostgresBound
+    ? f2Repositories.documentVault.getActiveObjectStoreImplementation()
+    : 'InMemoryPrivateBinaryObjectStore';
 
   const dbAdapter =
     options.dbAdapter ??
@@ -89,6 +92,7 @@ export function createApiApp(options: CreateAppOptions = {}): {
       pgPool: boundPool,
       postgresRepositoryBound: isPostgresBound,
       executeLiveReadWriteProbe: isPostgresBound,
+      activeObjectStoreImplementation,
     });
   const storageRegistry = options.storageRegistry ?? createStorageBoundaryRegistry();
 
@@ -101,7 +105,12 @@ export function createApiApp(options: CreateAppOptions = {}): {
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '5mb' }));
-  app.use(createIsolationMiddleware(undefined, { nodeEnv: env.nodeEnv }));
+  app.use(
+    createIsolationMiddleware(undefined, {
+      nodeEnv: env.nodeEnv,
+      organisationsRepository: f2Repositories.organisations,
+    })
+  );
 
   app.use(
     '/api',

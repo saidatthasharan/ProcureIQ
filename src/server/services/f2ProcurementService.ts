@@ -134,6 +134,7 @@ export class PhaseF2ProcurementService {
         actorIdentity: ctx.actorIdentity,
         role: ctx.actorRole,
         identityResolutionMode: ctx.identityResolutionMode,
+        membershipVerifiedFromDatabase: Boolean(ctx.membershipVerifiedFromDatabase),
         simulationNotice: ctx.simulationNotice,
         permissions: {
           canCreateOrEditRfx: ['category_buyer', 'procurement_head'].includes(ctx.actorRole),

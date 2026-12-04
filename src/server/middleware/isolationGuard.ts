@@ -6,6 +6,7 @@ import {
   IdentityResolutionMode,
   RequestIsolationContext,
 } from '../../types/sandbox.ts';
+import type { IOrganisationRepository } from '../repositories/f2ProcurementRepositories.ts';
 import { ApiError } from './errorHandler.ts';
 
 const VALID_ENV_SCOPES: EnvironmentScope[] = ['operational', 'sandbox', 'ai_lab'];
@@ -394,6 +395,7 @@ export function signAsymmetricJwtToken(
 export interface IdentityAndOrgResolver {
   readonly mode: IdentityResolutionMode;
   resolveContext(req: Request): RequestIsolationContext;
+  resolveContextAsync?(req: Request): Promise<RequestIsolationContext>;
 }
 
 export class LocalDevelopmentSimulationIdentityResolver implements IdentityAndOrgResolver {
@@ -466,6 +468,8 @@ export class SupabaseJwtSessionIdentityResolver implements IdentityAndOrgResolve
   private readonly explicitExpectedIssuer: string | null;
   private readonly explicitExpectedAudience: string | null;
   private readonly nodeEnv: 'development' | 'production' | 'test';
+  private readonly organisationsRepository?: IOrganisationRepository;
+  private readonly requirePreProvisionedDatabaseMembership: boolean;
   private readonly fallbackDevResolver = new LocalDevelopmentSimulationIdentityResolver();
   private readonly ephemeralFallbackSecret = crypto.randomBytes(32).toString('hex');
 
@@ -478,6 +482,8 @@ export class SupabaseJwtSessionIdentityResolver implements IdentityAndOrgResolve
       expectedIssuer?: string | null;
       expectedAudience?: string | null;
       nodeEnv?: 'development' | 'production' | 'test';
+      organisationsRepository?: IOrganisationRepository;
+      requirePreProvisionedDatabaseMembership?: boolean;
     } = {}
   ) {
     this.explicitJwtSecret = options.jwtSecret ?? null;
@@ -487,6 +493,10 @@ export class SupabaseJwtSessionIdentityResolver implements IdentityAndOrgResolve
     this.explicitExpectedIssuer = options.expectedIssuer ?? null;
     this.explicitExpectedAudience = options.expectedAudience ?? null;
     this.nodeEnv = options.nodeEnv || 'development';
+    this.organisationsRepository = options.organisationsRepository;
+    this.requirePreProvisionedDatabaseMembership = Boolean(
+      options.requirePreProvisionedDatabaseMembership
+    );
   }
 
   private buildVerifierOptions(): JwtVerificationOptions {
@@ -688,10 +698,274 @@ export class SupabaseJwtSessionIdentityResolver implements IdentityAndOrgResolve
         identityResolutionMode: 'trusted_server_session',
         simulationNotice:
           'VERIFIED SERVER SESSION: Identity, organisation membership, and role resolved from cryptographically verified Bearer JWT.',
+        authUserId: claims.sub,
       };
     }
 
     return this.fallbackDevResolver.resolveContext(req);
+  }
+
+  /**
+   * Resolves request identity context AND verifies organisation membership and role
+   * against trusted database records (`public.users` + `public.organisation_memberships`).
+   *
+   * CRITICAL (Phase F.3 Pre-Supabase Readiness Requirement #3):
+   * - Does NOT treat a cryptographically valid JWT as sufficient proof of organisation membership.
+   * - Queries `organisationsRepository.verifyDatabaseMembership()` for `claims.sub`.
+   * - Rejects deactivated users (`403 USER_ACCOUNT_INACTIVE`).
+   * - Rejects unprovisioned users attempting to access an existing organisation (`403 ORG_MEMBERSHIP_NOT_FOUND`).
+   * - Enforces the database membership role as authoritative and blocks any JWT claim or HTTP header
+   *   attempting to escalate or override the database role (`403 ROLE_ESCALATION_FORBIDDEN`).
+   * - Supports resolving `orgId` and `actorRole` purely from `public.organisation_memberships` when
+   *   a valid JWT contains only `sub` without `app_metadata.org_id`.
+   */
+  public async resolveContextAsync(req: Request): Promise<RequestIsolationContext> {
+    if (
+      req.path === '/health' ||
+      req.path === '/api/health' ||
+      req.path === '/schema/migrations' ||
+      req.path === '/api/schema/migrations'
+    ) {
+      return this.fallbackDevResolver.resolveContext(req);
+    }
+
+    const authHeader = req.headers.authorization;
+    const hasBearer =
+      typeof authHeader === 'string' && authHeader.startsWith('Bearer ');
+
+    if (!hasBearer || !this.organisationsRepository) {
+      return this.resolveContext(req);
+    }
+
+    const token = authHeader!.slice('Bearer '.length).trim();
+    const verifierOptions = this.buildVerifierOptions();
+    const claims = verifySupabaseJwtToken(token, verifierOptions);
+
+    // 1. Block service_role tokens on client-facing routes
+    if (claims.role === 'service_role') {
+      throw new ApiError(
+        403,
+        'SERVICE_ROLE_TOKEN_FORBIDDEN',
+        'Supabase service_role credentials must never be used as client Bearer session tokens.'
+      );
+    }
+
+    const jwtExplicitRole =
+      claims.app_metadata?.procureiq_role ||
+      claims.app_metadata?.procurement_role ||
+      claims.procureiq_role ||
+      claims.procurement_role ||
+      (claims.role && claims.role !== 'authenticated' && claims.role !== 'anon'
+        ? (claims.role as ProcurementRole)
+        : undefined);
+    const jwtOrgId = (claims.app_metadata?.org_id || claims.org_id || '').trim();
+
+    // 2. Block untrusted user_metadata role or org_id claims
+    if (
+      claims.user_metadata &&
+      (claims.user_metadata.procureiq_role ||
+        claims.user_metadata.procurement_role ||
+        claims.user_metadata.role ||
+        claims.user_metadata.org_id)
+    ) {
+      const userMetaRole =
+        claims.user_metadata.procureiq_role ||
+        claims.user_metadata.procurement_role ||
+        claims.user_metadata.role;
+      if (userMetaRole && userMetaRole !== jwtExplicitRole) {
+        throw new ApiError(
+          403,
+          'ROLE_ESCALATION_FORBIDDEN',
+          `Untrusted user_metadata role claim "${String(
+            userMetaRole
+          )}" cannot override server-controlled role.`
+        );
+      }
+      if (
+        claims.user_metadata.org_id &&
+        claims.user_metadata.org_id !== jwtOrgId
+      ) {
+        throw new ApiError(
+          403,
+          'UNTRUSTED_USER_METADATA_CLAIM',
+          `Untrusted user_metadata.org_id="${claims.user_metadata.org_id}" cannot override server-controlled organisation membership.`
+        );
+      }
+    }
+
+    if (jwtOrgId && !/^[A-Za-z0-9_-]{3,64}$/.test(jwtOrgId)) {
+      throw new ApiError(
+        403,
+        'ORG_MEMBERSHIP_NOT_FOUND',
+        `Invalid organisation identifier "${jwtOrgId}" in JWT claim.`
+      );
+    }
+    if (jwtExplicitRole && !VALID_ROLES.includes(jwtExplicitRole)) {
+      throw new ApiError(
+        403,
+        'INVALID_MEMBERSHIP_ROLE',
+        `Verified JWT has unrecognized procurement role "${String(jwtExplicitRole)}".`
+      );
+    }
+
+    const headerOrgRaw = req.headers['x-procureiq-org-id'];
+    const headerOrg =
+      typeof headerOrgRaw === 'string' && headerOrgRaw.trim().length > 0
+        ? headerOrgRaw.trim()
+        : null;
+    const headerRoleRaw = req.headers['x-procureiq-role'];
+    const headerRole =
+      typeof headerRoleRaw === 'string' && headerRoleRaw.trim().length > 0
+        ? headerRoleRaw.trim()
+        : null;
+
+    // Immediate header conflict check against explicit JWT claims
+    if (jwtOrgId && headerOrg && headerOrg !== jwtOrgId) {
+      throw new ApiError(
+        403,
+        'CROSS_ORGANISATION_ACCESS_DENIED',
+        `Verified JWT belongs to organisation "${jwtOrgId}" and cannot spoof header x-procureiq-org-id="${headerOrg}".`
+      );
+    }
+    if (jwtExplicitRole && headerRole && headerRole !== jwtExplicitRole) {
+      throw new ApiError(
+        403,
+        'ROLE_ESCALATION_FORBIDDEN',
+        `Verified JWT role is "${jwtExplicitRole}" and cannot be escalated or overridden via header x-procureiq-role="${headerRole}".`
+      );
+    }
+
+    // 3. Query trusted database records (public.users + public.organisation_memberships)
+    const dbCheck = await this.organisationsRepository.verifyDatabaseMembership({
+      authSubject: claims.sub,
+      requestedOrgId: jwtOrgId || undefined,
+    });
+
+    if (dbCheck.userExists && !dbCheck.userIsActive) {
+      throw new ApiError(
+        403,
+        'USER_ACCOUNT_INACTIVE',
+        `Authenticated user account "${claims.sub}" is deactivated in trusted database records.`
+      );
+    }
+
+    const rawEnvHeader = req.headers['x-procureiq-env'];
+    const envCandidate: EnvironmentScope =
+      typeof rawEnvHeader === 'string' &&
+      VALID_ENV_SCOPES.includes(rawEnvHeader.trim() as EnvironmentScope)
+        ? (rawEnvHeader.trim() as EnvironmentScope)
+        : 'operational';
+
+    const actorName =
+      claims.user_metadata?.full_name ||
+      claims.full_name ||
+      claims.email ||
+      `Verified User (${claims.sub})`;
+
+    const verifiedDbMembership = jwtOrgId
+      ? dbCheck.matchingMembership
+      : dbCheck.primaryMembership;
+
+    if (verifiedDbMembership) {
+      if (!verifiedDbMembership.isActive) {
+        throw new ApiError(
+          403,
+          'USER_ACCOUNT_INACTIVE',
+          `Authenticated user membership in organisation "${verifiedDbMembership.orgId}" is inactive in trusted database records.`
+        );
+      }
+
+      // Authoritative database role check: block any JWT role claim that conflicts with database membership role
+      if (jwtExplicitRole && jwtExplicitRole !== verifiedDbMembership.role) {
+        throw new ApiError(
+          403,
+          'ROLE_ESCALATION_FORBIDDEN',
+          `JWT role claim "${jwtExplicitRole}" conflicts with trusted database membership role "${verifiedDbMembership.role}" in public.organisation_memberships.`
+        );
+      }
+
+      // Authoritative database check against client headers
+      if (headerOrg && headerOrg !== verifiedDbMembership.orgId) {
+        throw new ApiError(
+          403,
+          'CROSS_ORGANISATION_ACCESS_DENIED',
+          `Trusted database membership belongs to organisation "${verifiedDbMembership.orgId}" and cannot be overridden via header x-procureiq-org-id="${headerOrg}".`
+        );
+      }
+      if (headerRole && headerRole !== verifiedDbMembership.role) {
+        throw new ApiError(
+          403,
+          'ROLE_ESCALATION_FORBIDDEN',
+          `Trusted database membership role is "${verifiedDbMembership.role}" and cannot be escalated or overridden via header x-procureiq-role="${headerRole}".`
+        );
+      }
+
+      return {
+        orgId: verifiedDbMembership.orgId,
+        environmentScope: envCandidate,
+        actorIdentity: verifiedDbMembership.fullName || actorName,
+        actorRole: verifiedDbMembership.role,
+        identityResolutionMode: 'trusted_server_session',
+        simulationNotice:
+          'VERIFIED SERVER SESSION: Identity, organisation membership, and role verified from cryptographically signed JWT and trusted database membership records.',
+        authUserId: claims.sub,
+        membershipVerifiedFromDatabase: true,
+      };
+    }
+
+    // 4. No matching membership row found in public.organisation_memberships
+    if (!jwtOrgId) {
+      throw new ApiError(
+        403,
+        'ORG_MEMBERSHIP_NOT_FOUND',
+        `Verified JWT subject "${claims.sub}" does not have an active organisation membership in trusted database records.`
+      );
+    }
+
+    if (
+      dbCheck.userExists ||
+      dbCheck.orgHasMembers ||
+      this.requirePreProvisionedDatabaseMembership
+    ) {
+      throw new ApiError(
+        403,
+        'ORG_MEMBERSHIP_NOT_FOUND',
+        `Cryptographically valid JWT rejected: subject "${claims.sub}" does not hold an active membership record for organisation "${jwtOrgId}" in public.organisation_memberships.`
+      );
+    }
+
+    // 5. Initial bootstrap of a brand-new organisation with zero existing members
+    const bootstrapRole: ProcurementRole = jwtExplicitRole || 'category_buyer';
+    if (headerRole && headerRole !== bootstrapRole) {
+      throw new ApiError(
+        403,
+        'ROLE_ESCALATION_FORBIDDEN',
+        `Verified JWT role is "${bootstrapRole}" and cannot be escalated or overridden via header x-procureiq-role="${headerRole}".`
+      );
+    }
+
+    const provisioned =
+      await this.organisationsRepository.provisionUserMembership({
+        authSubject: claims.sub,
+        orgId: jwtOrgId,
+        role: bootstrapRole,
+        email: claims.email,
+        fullName: actorName,
+        isActive: true,
+        isPrimaryOrg: true,
+      });
+
+    return {
+      orgId: provisioned.orgId,
+      environmentScope: envCandidate,
+      actorIdentity: provisioned.fullName,
+      actorRole: provisioned.role,
+      identityResolutionMode: 'trusted_server_session',
+      simulationNotice:
+        'VERIFIED SERVER SESSION: Identity, organisation membership, and role verified from cryptographically signed JWT and trusted database membership records.',
+      authUserId: claims.sub,
+      membershipVerifiedFromDatabase: true,
+    };
   }
 }
 
@@ -713,6 +987,8 @@ export function createIsolationMiddleware(
     keysByKid?: Record<string, JwtVerificationKeyEntry>;
     expectedIssuer?: string | null;
     expectedAudience?: string | null;
+    organisationsRepository?: IOrganisationRepository;
+    requirePreProvisionedDatabaseMembership?: boolean;
   }
 ) {
   const activeResolver =
@@ -725,19 +1001,27 @@ export function createIsolationMiddleware(
       keysByKid: options?.keysByKid,
       expectedIssuer: options?.expectedIssuer ?? null,
       expectedAudience: options?.expectedAudience ?? null,
+      organisationsRepository: options?.organisationsRepository,
+      requirePreProvisionedDatabaseMembership:
+        options?.requirePreProvisionedDatabaseMembership,
     });
 
   return (req: Request, res: Response, next: NextFunction): void => {
-    try {
-      const ctx = activeResolver.resolveContext(req);
+    const run = async (): Promise<void> => {
+      const ctx = activeResolver.resolveContextAsync
+        ? await activeResolver.resolveContextAsync(req)
+        : activeResolver.resolveContext(req);
       req.isolationContext = ctx;
       res.setHeader('x-procureiq-identity-mode', ctx.identityResolutionMode);
       res.setHeader('x-procureiq-env-scope', ctx.environmentScope);
       res.setHeader('x-procureiq-org-scope', ctx.orgId);
+      res.setHeader(
+        'x-procureiq-db-membership-verified',
+        String(Boolean(ctx.membershipVerifiedFromDatabase))
+      );
       next();
-    } catch (err) {
-      next(err);
-    }
+    };
+    run().catch((err) => next(err));
   };
 }
 

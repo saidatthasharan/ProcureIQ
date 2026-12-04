@@ -25,6 +25,8 @@ export interface RequestIsolationContext {
   actorRole: 'category_buyer' | 'procurement_head' | 'finance_controller' | 'auditor';
   identityResolutionMode: IdentityResolutionMode;
   simulationNotice: string;
+  authUserId?: string;
+  membershipVerifiedFromDatabase?: boolean;
 }
 
 export type SandboxScenarioId =

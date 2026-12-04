@@ -20,6 +20,10 @@ export type ActiveRepositoryImplementation =
   | 'PostgresPhaseF2RepositoryRegistry'
   | 'InMemoryPhaseF2RepositoryRegistry';
 
+export type ActiveObjectStoreImplementation =
+  | 'SupabasePrivateBinaryObjectStore'
+  | 'InMemoryPrivateBinaryObjectStore';
+
 export interface DatabaseHealthReport {
   configured: boolean;
   provider?: DatabaseProvider;
@@ -29,6 +33,7 @@ export interface DatabaseHealthReport {
   readWriteVerified: boolean;
   postgresRepositoryBound: boolean;
   activeRepositoryImplementation?: ActiveRepositoryImplementation;
+  activeObjectStoreImplementation?: ActiveObjectStoreImplementation;
   persistentStorageActive: boolean;
   activeStorageEngine:
     | 'in_memory_ephemeral'
@@ -66,6 +71,7 @@ export interface SupabaseAdapterOptions {
    * executes a live transactional read/write probe inside `checkHealth()`.
    */
   executeLiveReadWriteProbe?: boolean;
+  activeObjectStoreImplementation?: ActiveObjectStoreImplementation;
 }
 
 function extractSafeHost(urlStr: string | null): string | null {
@@ -105,6 +111,7 @@ export class SupabasePostgresAdapter implements IDatabaseAdapter {
   private readonly postgresRepositoryBound: boolean;
   private readonly readWriteVerifiedOverride: boolean;
   private readonly executeLiveReadWriteProbe: boolean;
+  private readonly activeObjectStoreImplementation: ActiveObjectStoreImplementation;
 
   constructor(env: ServerEnvConfig, options: SupabaseAdapterOptions = {}) {
     this.env = env;
@@ -112,6 +119,11 @@ export class SupabasePostgresAdapter implements IDatabaseAdapter {
     this.postgresRepositoryBound = Boolean(options.postgresRepositoryBound);
     this.readWriteVerifiedOverride = Boolean(options.readWriteVerified);
     this.executeLiveReadWriteProbe = Boolean(options.executeLiveReadWriteProbe);
+    this.activeObjectStoreImplementation =
+      options.activeObjectStoreImplementation ??
+      (this.env.supabase.url && this.env.supabase.serviceRoleKeyConfigured
+        ? 'SupabasePrivateBinaryObjectStore'
+        : 'InMemoryPrivateBinaryObjectStore');
   }
 
   public isConfigured(): boolean {
@@ -152,6 +164,8 @@ export class SupabasePostgresAdapter implements IDatabaseAdapter {
       this.postgresRepositoryBound
         ? 'PostgresPhaseF2RepositoryRegistry'
         : 'InMemoryPhaseF2RepositoryRegistry';
+    const activeObjectStoreImplementation: ActiveObjectStoreImplementation =
+      this.activeObjectStoreImplementation;
     const safeHost =
       extractSafeHost(this.env.postgres.connectionString) ||
       extractSafeHost(this.env.supabase.url) ||
@@ -270,6 +284,7 @@ export class SupabasePostgresAdapter implements IDatabaseAdapter {
             readWriteVerified: true,
             postgresRepositoryBound: true,
             activeRepositoryImplementation: 'PostgresPhaseF2RepositoryRegistry',
+        activeObjectStoreImplementation,
             persistentStorageActive: true,
             activeStorageEngine: 'supabase_postgres_persistent',
             mode,
@@ -363,6 +378,7 @@ export class SupabasePostgresAdapter implements IDatabaseAdapter {
               readWriteVerified: true,
               postgresRepositoryBound: true,
               activeRepositoryImplementation: 'PostgresPhaseF2RepositoryRegistry',
+        activeObjectStoreImplementation,
               persistentStorageActive: true,
               activeStorageEngine: 'supabase_postgres_persistent',
               mode,

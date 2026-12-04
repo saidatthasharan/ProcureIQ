@@ -17,12 +17,17 @@ import {
 import { DocumentChunkRecord } from '../../types/ragLab.ts';
 import { EnvironmentScope, RequestIsolationContext } from '../../types/sandbox.ts';
 import { ServerEnvConfig } from '../config/env.ts';
-import { createNodePgPool, IPostgresPool } from '../database/postgresClient.ts';
+import {
+  createNodePgPool,
+  deriveAuthUserUuidFromSubject,
+  IPostgresPool,
+} from '../database/postgresClient.ts';
 import { assertIsolationBoundaryMatch } from '../middleware/isolationGuard.ts';
 import { ApiError } from '../middleware/errorHandler.ts';
 import {
   createPostgresPhaseF2RepositoryRegistry,
   IPrivateBinaryObjectStore,
+  SupabasePrivateBinaryObjectStore,
 } from './postgresPhaseF2Repositories.ts';
 
 /**
@@ -178,6 +183,25 @@ export interface AwardRecommendationEntity {
 
 export type MaybePromise<T> = T | Promise<T>;
 
+export interface ProvisionUserMembershipInput {
+  authSubject: string;
+  orgId: string;
+  role: ProcurementRole;
+  email?: string;
+  fullName?: string;
+  isActive?: boolean;
+  isPrimaryOrg?: boolean;
+}
+
+export interface DatabaseMembershipVerificationResult {
+  userExists: boolean;
+  userIsActive: boolean;
+  orgExists: boolean;
+  orgHasMembers: boolean;
+  matchingMembership: UserMembershipEntity | null;
+  primaryMembership: UserMembershipEntity | null;
+}
+
 // Repository Interfaces
 export interface IOrganisationRepository {
   ensureOrganisation(
@@ -191,6 +215,13 @@ export interface IOrganisationRepository {
   listMemberships(
     ctx: RequestIsolationContext
   ): MaybePromise<UserMembershipEntity[]>;
+  provisionUserMembership(
+    input: ProvisionUserMembershipInput
+  ): MaybePromise<UserMembershipEntity>;
+  verifyDatabaseMembership(params: {
+    authSubject: string;
+    requestedOrgId?: string;
+  }): MaybePromise<DatabaseMembershipVerificationResult>;
 }
 
 export interface IRfxEventRepository {
@@ -319,6 +350,17 @@ export interface IPhaseF2RepositoryRegistry {
 class InMemoryOrganisationRepository implements IOrganisationRepository {
   private readonly orgs = new Map<string, OrganisationEntity>();
   private readonly memberships = new Map<string, UserMembershipEntity[]>();
+  private readonly usersByAuthUuid = new Map<
+    string,
+    {
+      userId: string;
+      email: string;
+      fullName: string;
+      defaultRole: ProcurementRole;
+      isActive: boolean;
+      createdAt: string;
+    }
+  >();
 
   public ensureOrganisation(
     ctx: RequestIsolationContext,
@@ -345,20 +387,37 @@ class InMemoryOrganisationRepository implements IOrganisationRepository {
 
   private ensureActorMembership(ctx: RequestIsolationContext): void {
     const list = this.memberships.get(ctx.orgId) ?? [];
+    const targetUserId = ctx.authUserId
+      ? deriveAuthUserUuidFromSubject(ctx.authUserId)
+      : `USR-${ctx.orgId}-${list.length + 1}`;
     const exists = list.some(
-      (m) => m.fullName === ctx.actorIdentity && m.role === ctx.actorRole
+      (m) =>
+        m.userId === targetUserId ||
+        (m.fullName === ctx.actorIdentity && m.role === ctx.actorRole)
     );
     if (!exists) {
+      const now = new Date().toISOString();
+      const email = `${ctx.actorRole}@${ctx.orgId.toLowerCase()}.procureiq.internal`;
       list.push({
-        userId: `USR-${ctx.orgId}-${list.length + 1}`,
+        userId: targetUserId,
         orgId: ctx.orgId,
-        email: `${ctx.actorRole}@${ctx.orgId.toLowerCase()}.procureiq.internal`,
+        email,
         fullName: ctx.actorIdentity,
         role: ctx.actorRole,
         isActive: true,
-        createdAt: new Date().toISOString(),
+        createdAt: now,
       });
       this.memberships.set(ctx.orgId, list);
+      if (ctx.authUserId) {
+        this.usersByAuthUuid.set(targetUserId, {
+          userId: targetUserId,
+          email,
+          fullName: ctx.actorIdentity,
+          defaultRole: ctx.actorRole,
+          isActive: true,
+          createdAt: now,
+        });
+      }
     }
   }
 
@@ -380,6 +439,105 @@ class InMemoryOrganisationRepository implements IOrganisationRepository {
   public listMemberships(ctx: RequestIsolationContext): UserMembershipEntity[] {
     this.ensureOrganisation(ctx);
     return structuredClone(this.memberships.get(ctx.orgId) ?? []);
+  }
+
+  public provisionUserMembership(
+    input: ProvisionUserMembershipInput
+  ): UserMembershipEntity {
+    const authUserId = deriveAuthUserUuidFromSubject(input.authSubject);
+    const now = new Date().toISOString();
+    const isActive = input.isActive ?? true;
+    const fullName = input.fullName?.trim() || `User (${input.authSubject})`;
+    const email =
+      input.email?.trim() ||
+      `${input.role}@${input.orgId.toLowerCase()}.procureiq.internal`;
+
+    if (!this.orgs.has(input.orgId)) {
+      this.orgs.set(input.orgId, {
+        id: input.orgId,
+        slug: input.orgId.toLowerCase().replace(/[^a-z0-9-]+/g, '-'),
+        name: `Organisation ${input.orgId}`,
+        baseCurrency: 'INR',
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    this.usersByAuthUuid.set(authUserId, {
+      userId: authUserId,
+      email,
+      fullName,
+      defaultRole: input.role,
+      isActive,
+      createdAt: now,
+    });
+
+    const orgList = this.memberships.get(input.orgId) ?? [];
+    const existingIdx = orgList.findIndex((m) => m.userId === authUserId);
+    const entity: UserMembershipEntity = {
+      userId: authUserId,
+      orgId: input.orgId,
+      email,
+      fullName,
+      role: input.role,
+      isActive,
+      createdAt: now,
+    };
+    if (existingIdx >= 0) {
+      orgList[existingIdx] = entity;
+    } else {
+      orgList.push(entity);
+    }
+    this.memberships.set(input.orgId, orgList);
+    return structuredClone(entity);
+  }
+
+  public verifyDatabaseMembership(params: {
+    authSubject: string;
+    requestedOrgId?: string;
+  }): DatabaseMembershipVerificationResult {
+    const authUserId = deriveAuthUserUuidFromSubject(params.authSubject);
+    const userRecord = this.usersByAuthUuid.get(authUserId);
+    const userExists = Boolean(userRecord);
+    const userIsActive = userRecord ? userRecord.isActive : false;
+
+    const userMemberships: UserMembershipEntity[] = [];
+    for (const [, list] of this.memberships.entries()) {
+      for (const m of list) {
+        if (m.userId === authUserId) {
+          userMemberships.push({
+            ...m,
+            isActive: userRecord ? userRecord.isActive : m.isActive,
+          });
+        }
+      }
+    }
+
+    const primaryMembership = userMemberships[0] ?? null;
+    const matchingMembership = params.requestedOrgId
+      ? userMemberships.find((m) => m.orgId === params.requestedOrgId) ?? null
+      : primaryMembership;
+
+    const orgMemberList = params.requestedOrgId
+      ? this.memberships.get(params.requestedOrgId) ?? []
+      : [];
+    const orgHasMembers = orgMemberList.length > 0;
+    const orgExists = params.requestedOrgId
+      ? this.orgs.has(params.requestedOrgId) || orgHasMembers
+      : Boolean(primaryMembership);
+
+    return {
+      userExists,
+      userIsActive,
+      orgExists,
+      orgHasMembers,
+      matchingMembership: matchingMembership
+        ? structuredClone(matchingMembership)
+        : null,
+      primaryMembership: primaryMembership
+        ? structuredClone(primaryMembership)
+        : null,
+    };
   }
 }
 
@@ -818,11 +976,24 @@ export function createPhaseF2RepositoryRegistry(
   options: PhaseF2RepositoryFactoryOptions = {}
 ): IPhaseF2RepositoryRegistry {
   const appRole = options.env?.postgres.appRole ?? 'procureiq_app';
+  const disallowInMemoryObjectStore =
+    options.env?.nodeEnv === 'production' &&
+    !options.allowInMemoryInProductionForTests;
+
+  const resolvedObjectStore: IPrivateBinaryObjectStore | undefined =
+    options.objectStore ??
+    (options.env?.supabase.url && options.env?.supabase.serviceRoleKey
+      ? new SupabasePrivateBinaryObjectStore({
+          supabaseUrl: options.env.supabase.url,
+          serviceRoleKey: options.env.supabase.serviceRoleKey,
+        })
+      : undefined);
 
   if (options.pgPool) {
     return createPostgresPhaseF2RepositoryRegistry(options.pgPool, {
       appRole,
-      objectStore: options.objectStore,
+      objectStore: resolvedObjectStore,
+      disallowInMemoryObjectStore,
     });
   }
 
@@ -838,7 +1009,8 @@ export function createPhaseF2RepositoryRegistry(
     const livePool = createNodePgPool(options.env.postgres.connectionString);
     return createPostgresPhaseF2RepositoryRegistry(livePool, {
       appRole,
-      objectStore: options.objectStore,
+      objectStore: resolvedObjectStore,
+      disallowInMemoryObjectStore,
     });
   }
 

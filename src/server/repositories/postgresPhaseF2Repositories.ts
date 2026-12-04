@@ -10,6 +10,7 @@ import { DocumentChunkRecord } from '../../types/ragLab.ts';
 import { EnvironmentScope, RequestIsolationContext } from '../../types/sandbox.ts';
 import { calculateVendorQualification, sha256Hex } from '../../services/procurementEngine.ts';
 import {
+  deriveAuthUserUuidFromSubject,
   deriveDeterministicAuthUserId,
   executeTenantScopedTransaction,
   IPostgresPool,
@@ -19,6 +20,7 @@ import { ApiError } from '../middleware/errorHandler.ts';
 import { assertIsolationBoundaryMatch } from '../middleware/isolationGuard.ts';
 import {
   AwardRecommendationEntity,
+  DatabaseMembershipVerificationResult,
   DocumentExtractionJobEntity,
   ExtractedQuotationEntity,
   IAppendOnlyAuditRepository,
@@ -29,6 +31,7 @@ import {
   IRfxEventRepository,
   IScenarioAndAwardRepository,
   OrganisationEntity,
+  ProvisionUserMembershipInput,
   RfxEventEntity,
   ScenarioSimulationEntity,
   SupplierDocumentEntity,
@@ -36,7 +39,13 @@ import {
   UserMembershipEntity,
 } from './f2ProcurementRepositories.ts';
 
+export const PRIVATE_SUPPLIER_DOCUMENTS_BUCKET = 'supplier-documents-vault' as const;
+const MAX_VAULT_OBJECT_BYTES = 26_214_400; // 25 MB
+
 export interface IPrivateBinaryObjectStore {
+  readonly implementationName:
+    | 'SupabasePrivateBinaryObjectStore'
+    | 'InMemoryPrivateBinaryObjectStore';
   putObject(
     ctx: RequestIsolationContext,
     storageObjectKey: string,
@@ -50,12 +59,328 @@ export interface IPrivateBinaryObjectStore {
   ): Promise<Uint8Array | null>;
 }
 
+export interface ValidatedOrganisationObjectPath {
+  bucketName: typeof PRIVATE_SUPPLIER_DOCUMENTS_BUCKET;
+  bucketRelativePath: string;
+  canonicalObjectKey: string;
+  orgIdSegment: string;
+  rfxIdSegment: string;
+  supplierIdSegment: string;
+}
+
 /**
- * Default server-side private binary object vault backing PostgreSQL document versions
- * when external Nhost Storage / S3 is not yet bound (Stage 4 binds Nhost Storage adapter).
- * Enforces organisation ownership and SHA-256 content-hash verification on read and write.
+ * Validates and normalizes an object key inside the private `supplier-documents-vault` bucket.
+ * Enforces:
+ * - Zero path traversal (`..`, `\`, leading `/`, empty segments, or control chars).
+ * - Minimum 3 folder segments (`{org_id}/{rfx_id}/{supplier_id}/{version_filename}`),
+ *   matching PostgreSQL `storage.objects` RLS policy `array_length(storage.foldername(name), 1) >= 3`.
+ * - Strict tenant confinement: `(storage.foldername(name))[1]` MUST equal `callerOrgId`.
+ */
+export function validateOrganisationScopedObjectPath(
+  callerOrgId: string,
+  storageObjectKey: string
+): ValidatedOrganisationObjectPath {
+  const rawKey = String(storageObjectKey || '').trim();
+  if (
+    !rawKey ||
+    rawKey.includes('..') ||
+    rawKey.includes('\\') ||
+    rawKey.startsWith('/') ||
+    rawKey.endsWith('/') ||
+    rawKey.includes('//') ||
+    /[\u0000-\u001f]/.test(rawKey)
+  ) {
+    throw new ApiError(
+      400,
+      'INVALID_STORAGE_OBJECT_KEY',
+      'Storage object key contains invalid path segments or traversal sequences.'
+    );
+  }
+
+  const bucketPrefix = `${PRIVATE_SUPPLIER_DOCUMENTS_BUCKET}/`;
+  const bucketRelativePath = rawKey.startsWith(bucketPrefix)
+    ? rawKey.slice(bucketPrefix.length)
+    : rawKey;
+
+  const segments = bucketRelativePath.split('/').filter((s) => s.length > 0);
+  if (segments.length < 4) {
+    throw new ApiError(
+      400,
+      'INVALID_STORAGE_OBJECT_KEY',
+      `Storage object key must follow "{org_id}/{rfx_id}/{supplier_id}/{version_filename}" inside private bucket "${PRIVATE_SUPPLIER_DOCUMENTS_BUCKET}".`
+    );
+  }
+
+  const [orgIdSegment, rfxIdSegment, supplierIdSegment, ...fileSegments] =
+    segments as [string, string, string, ...string[]];
+  const fileLeaf = fileSegments.join('/');
+
+  if (!/^v[1-9]\d*_.+/i.test(fileLeaf)) {
+    throw new ApiError(
+      400,
+      'INVALID_STORAGE_OBJECT_KEY',
+      `Storage object key filename segment "${fileLeaf}" must include an explicit immutable version prefix ("v{n}_{filename}").`
+    );
+  }
+
+  if (orgIdSegment !== callerOrgId) {
+    throw new ApiError(
+      403,
+      'CROSS_ORGANISATION_ACCESS_DENIED',
+      `Cross-organisation storage access denied: caller in organisation "${callerOrgId}" cannot access storage path owned by organisation "${orgIdSegment}".`
+    );
+  }
+
+  return {
+    bucketName: PRIVATE_SUPPLIER_DOCUMENTS_BUCKET,
+    bucketRelativePath,
+    canonicalObjectKey: `${PRIVATE_SUPPLIER_DOCUMENTS_BUCKET}/${bucketRelativePath}`,
+    orgIdSegment,
+    rfxIdSegment,
+    supplierIdSegment,
+  };
+}
+
+export interface SupabasePrivateBinaryObjectStoreOptions {
+  supabaseUrl: string;
+  serviceRoleKey: string;
+  bucketName?: typeof PRIVATE_SUPPLIER_DOCUMENTS_BUCKET;
+  fetchImpl?: typeof fetch;
+}
+
+/**
+ * Production Private Supabase Storage Adapter for `IPrivateBinaryObjectStore`.
+ *
+ * Security & Integrity Guarantees:
+ * 1. Uses dedicated private bucket `supplier-documents-vault` (`public = FALSE`).
+ * 2. Never exposes or constructs public URLs (`/storage/v1/object/public/...` is never used).
+ * 3. Keeps `serviceRoleKey` strictly server-side in a private field and redacts tokens from errors.
+ * 4. Enforces organisation-scoped object paths (`{org_id}/{rfx_id}/{supplier_id}/v{n}_{filename}`)
+ *    on both upload (`putObject`) and download (`getObject`).
+ * 5. Enforces `x-upsert: false` on upload so existing immutable document versions can never be overwritten.
+ * 6. Verifies SHA-256 content hashes before upload and after download against the PostgreSQL version ledger.
+ */
+export class SupabasePrivateBinaryObjectStore implements IPrivateBinaryObjectStore {
+  public readonly implementationName = 'SupabasePrivateBinaryObjectStore' as const;
+  private readonly baseUrl: string;
+  readonly #serviceRoleKey: string;
+  private readonly bucketName: typeof PRIVATE_SUPPLIER_DOCUMENTS_BUCKET;
+  private readonly fetchFn: typeof fetch;
+
+  constructor(options: SupabasePrivateBinaryObjectStoreOptions) {
+    const trimmedUrl = String(options.supabaseUrl || '').trim().replace(/\/+$/, '');
+    const trimmedKey = String(options.serviceRoleKey || '').trim();
+    if (!trimmedUrl || !/^https?:\/\//i.test(trimmedUrl)) {
+      throw new ApiError(
+        500,
+        'SUPABASE_STORAGE_URL_INVALID',
+        'SupabasePrivateBinaryObjectStore requires a valid HTTP/HTTPS SUPABASE_URL.'
+      );
+    }
+    if (!trimmedKey) {
+      throw new ApiError(
+        500,
+        'SUPABASE_STORAGE_KEY_MISSING',
+        'SupabasePrivateBinaryObjectStore requires a server-side SUPABASE_SERVICE_ROLE_KEY.'
+      );
+    }
+    this.baseUrl = trimmedUrl;
+    this.#serviceRoleKey = trimmedKey;
+    this.bucketName = options.bucketName ?? PRIVATE_SUPPLIER_DOCUMENTS_BUCKET;
+    this.fetchFn = options.fetchImpl ?? fetch;
+  }
+
+  public getBucketName(): typeof PRIVATE_SUPPLIER_DOCUMENTS_BUCKET {
+    return this.bucketName;
+  }
+
+  private redactErrorText(raw: string): string {
+    if (!raw) return 'Unknown storage error';
+    return raw
+      .split(this.#serviceRoleKey)
+      .join('[REDACTED_SERVICE_ROLE_KEY]')
+      .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]');
+  }
+
+  private encodeBucketRelativePath(bucketRelativePath: string): string {
+    return bucketRelativePath
+      .split('/')
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+  }
+
+  public async putObject(
+    ctx: RequestIsolationContext,
+    storageObjectKey: string,
+    bytes: Uint8Array,
+    expectedSha256: string
+  ): Promise<void> {
+    if (bytes.byteLength === 0) {
+      throw new ApiError(
+        400,
+        'EMPTY_DOCUMENT_PAYLOAD',
+        'Cannot upload an empty 0-byte document to private Supabase Storage.'
+      );
+    }
+    if (bytes.byteLength > MAX_VAULT_OBJECT_BYTES) {
+      throw new ApiError(
+        413,
+        'DOCUMENT_FILE_TOO_LARGE',
+        `Document payload (${bytes.byteLength} bytes) exceeds 25 MB vault limit.`
+      );
+    }
+
+    const actualSha256 = sha256Hex(Buffer.from(bytes).toString('hex'));
+    if (actualSha256 !== expectedSha256) {
+      throw new ApiError(
+        422,
+        'DOCUMENT_HASH_MISMATCH',
+        `Document SHA-256 integrity check failed prior to Supabase Storage upload (expected ${expectedSha256}, actual ${actualSha256}).`
+      );
+    }
+
+    const validatedPath = validateOrganisationScopedObjectPath(
+      ctx.orgId,
+      storageObjectKey
+    );
+    const encodedPath = this.encodeBucketRelativePath(
+      validatedPath.bucketRelativePath
+    );
+    const targetUrl = `${this.baseUrl}/storage/v1/object/${this.bucketName}/${encodedPath}`;
+
+    let response: Response;
+    try {
+      response = await this.fetchFn(targetUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.#serviceRoleKey}`,
+          apikey: this.#serviceRoleKey,
+          'Content-Type': 'application/octet-stream',
+          'x-upsert': 'false',
+          'x-procureiq-org-id': ctx.orgId,
+          'x-procureiq-sha256': expectedSha256,
+        },
+        body: Buffer.from(bytes),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new ApiError(
+        503,
+        'DOCUMENT_STORAGE_WRITE_FAILED',
+        `Private Supabase Storage upload failed (${this.redactErrorText(msg)}).`
+      );
+    }
+
+    if (response.status === 409) {
+      throw new ApiError(
+        403,
+        'DOCUMENT_VERSION_IMMUTABLE',
+        `Immutable document version object "${validatedPath.canonicalObjectKey}" already exists in private bucket "${this.bucketName}" and cannot be overwritten.`
+      );
+    }
+
+    if (!response.ok) {
+      let errSnippet = '';
+      try {
+        errSnippet = (await response.text()).slice(0, 200);
+      } catch {
+        errSnippet = `HTTP ${response.status}`;
+      }
+      if (response.status === 400 && /Duplicate|already exists/i.test(errSnippet)) {
+        throw new ApiError(
+          403,
+          'DOCUMENT_VERSION_IMMUTABLE',
+          `Immutable document version object "${validatedPath.canonicalObjectKey}" already exists in private bucket "${this.bucketName}" and cannot be overwritten.`
+        );
+      }
+      throw new ApiError(
+        503,
+        'DOCUMENT_STORAGE_WRITE_FAILED',
+        `Private Supabase Storage rejected upload with HTTP ${response.status} (${this.redactErrorText(
+          errSnippet
+        )}).`
+      );
+    }
+  }
+
+  public async getObject(
+    ctx: RequestIsolationContext,
+    storageObjectKey: string,
+    expectedSha256: string
+  ): Promise<Uint8Array | null> {
+    const validatedPath = validateOrganisationScopedObjectPath(
+      ctx.orgId,
+      storageObjectKey
+    );
+    const encodedPath = this.encodeBucketRelativePath(
+      validatedPath.bucketRelativePath
+    );
+    const targetUrl = `${this.baseUrl}/storage/v1/object/authenticated/${this.bucketName}/${encodedPath}`;
+
+    let response: Response;
+    try {
+      response = await this.fetchFn(targetUrl, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${this.#serviceRoleKey}`,
+          apikey: this.#serviceRoleKey,
+          'x-procureiq-org-id': ctx.orgId,
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new ApiError(
+        503,
+        'DOCUMENT_STORAGE_READ_FAILED',
+        `Private Supabase Storage download failed (${this.redactErrorText(msg)}).`
+      );
+    }
+
+    if (response.status === 404) {
+      return null;
+    }
+
+    if (!response.ok) {
+      let errSnippet = '';
+      try {
+        errSnippet = (await response.text()).slice(0, 200);
+      } catch {
+        errSnippet = `HTTP ${response.status}`;
+      }
+      if (response.status === 400 && /not_found|not found/i.test(errSnippet)) {
+        return null;
+      }
+      throw new ApiError(
+        503,
+        'DOCUMENT_STORAGE_READ_FAILED',
+        `Private Supabase Storage download failed with HTTP ${response.status} (${this.redactErrorText(
+          errSnippet
+        )}).`
+      );
+    }
+
+    const arrayBuf = await response.arrayBuffer();
+    const downloadedBytes = new Uint8Array(arrayBuf);
+    const actualSha256 = sha256Hex(Buffer.from(downloadedBytes).toString('hex'));
+    if (actualSha256 !== expectedSha256) {
+      throw new ApiError(
+        500,
+        'DOCUMENT_INTEGRITY_VERIFICATION_FAILED',
+        `Downloaded object "${validatedPath.canonicalObjectKey}" from private bucket "${this.bucketName}" failed SHA-256 verification against PostgreSQL version ledger.`
+      );
+    }
+
+    return downloadedBytes;
+  }
+}
+
+/**
+ * In-memory private binary object store strictly for local development and unit tests.
+ * Enforces the exact same organisation-scoped path validation, immutability, and SHA-256 verification.
+ * Blocked in production runtime unless `allowInMemoryInProductionForTests` is explicitly set.
  */
 export class InMemoryPrivateBinaryObjectStore implements IPrivateBinaryObjectStore {
+  public readonly implementationName = 'InMemoryPrivateBinaryObjectStore' as const;
   private readonly objects = new Map<
     string,
     { orgId: string; sha256: string; bytes: Uint8Array }
@@ -67,6 +392,10 @@ export class InMemoryPrivateBinaryObjectStore implements IPrivateBinaryObjectSto
     bytes: Uint8Array,
     expectedSha256: string
   ): Promise<void> {
+    const validatedPath = validateOrganisationScopedObjectPath(
+      ctx.orgId,
+      storageObjectKey
+    );
     const actualSha256 = sha256Hex(Buffer.from(bytes).toString('hex'));
     if (actualSha256 !== expectedSha256) {
       throw new ApiError(
@@ -75,7 +404,14 @@ export class InMemoryPrivateBinaryObjectStore implements IPrivateBinaryObjectSto
         `Document SHA-256 integrity check failed on upload (expected ${expectedSha256}, actual ${actualSha256}).`
       );
     }
-    this.objects.set(storageObjectKey, {
+    if (this.objects.has(validatedPath.canonicalObjectKey)) {
+      throw new ApiError(
+        403,
+        'DOCUMENT_VERSION_IMMUTABLE',
+        `Immutable document version object "${validatedPath.canonicalObjectKey}" already exists and cannot be overwritten.`
+      );
+    }
+    this.objects.set(validatedPath.canonicalObjectKey, {
       orgId: ctx.orgId,
       sha256: actualSha256,
       bytes: new Uint8Array(bytes),
@@ -87,7 +423,11 @@ export class InMemoryPrivateBinaryObjectStore implements IPrivateBinaryObjectSto
     storageObjectKey: string,
     expectedSha256: string
   ): Promise<Uint8Array | null> {
-    const entry = this.objects.get(storageObjectKey);
+    const validatedPath = validateOrganisationScopedObjectPath(
+      ctx.orgId,
+      storageObjectKey
+    );
+    const entry = this.objects.get(validatedPath.canonicalObjectKey);
     if (!entry) return null;
     if (entry.orgId !== ctx.orgId) {
       throw new ApiError(
@@ -111,6 +451,7 @@ export class InMemoryPrivateBinaryObjectStore implements IPrivateBinaryObjectSto
 export interface PostgresRepositoryOptions {
   appRole?: string;
   objectStore?: IPrivateBinaryObjectStore;
+  disallowInMemoryObjectStore?: boolean;
 }
 
 // ============================================================================
@@ -292,6 +633,192 @@ export class PostgresOrganisationRepository implements IOrganisationRepository {
           isActive: Boolean(r.is_active),
           createdAt: String(r.created_at),
         }));
+      }
+    );
+  }
+
+  public async provisionUserMembership(
+    input: ProvisionUserMembershipInput
+  ): Promise<UserMembershipEntity> {
+    const authUserId = deriveAuthUserUuidFromSubject(input.authSubject);
+    const isActive = input.isActive ?? true;
+    const isPrimaryOrg = input.isPrimaryOrg ?? true;
+    const fullName = input.fullName?.trim() || `User (${input.authSubject})`;
+    const safeSlug = input.authSubject
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '.')
+      .replace(/^\.+|\.+$/g, '');
+    const email =
+      input.email?.trim() ||
+      `${safeSlug || input.role}.${input.orgId.toLowerCase()}@procureiq.internal`;
+
+    const txCtx: RequestIsolationContext = {
+      orgId: input.orgId,
+      environmentScope: 'operational',
+      actorIdentity: fullName,
+      actorRole: input.role,
+      identityResolutionMode: 'trusted_server_session',
+      simulationNotice: 'Trusted membership provisioning transaction',
+      authUserId: input.authSubject,
+    };
+
+    return executeTenantScopedTransaction(
+      this.pool,
+      txCtx,
+      { appRole: this.appRole, authUserId },
+      async (client) => {
+        const now = new Date().toISOString();
+        const orgSlug = input.orgId.toLowerCase().replace(/[^a-z0-9-]+/g, '-');
+
+        await client.query(
+          `INSERT INTO public.organisations (id, slug, name, base_currency, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6)
+           ON CONFLICT (id) DO UPDATE
+             SET updated_at = EXCLUDED.updated_at
+           RETURNING id, slug, name, base_currency, created_at, updated_at`,
+          [input.orgId, orgSlug, `Organisation ${input.orgId}`, 'INR', now, now]
+        );
+
+        const userRes = await client.query<{ id: string }>(
+          `INSERT INTO public.users (id, auth_user_id, email, full_name, default_role, is_active, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+           ON CONFLICT (auth_user_id) DO UPDATE
+             SET full_name = EXCLUDED.full_name,
+                 default_role = EXCLUDED.default_role,
+                 is_active = EXCLUDED.is_active,
+                 updated_at = EXCLUDED.updated_at
+           RETURNING id`,
+          [authUserId, authUserId, email, fullName, input.role, isActive, now, now]
+        );
+        const userId = userRes.rows[0]?.id || authUserId;
+
+        await client.query(
+          `INSERT INTO public.organisation_memberships (org_id, user_id, role, is_primary_org, created_at)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (org_id, user_id) DO UPDATE
+             SET role = EXCLUDED.role`,
+          [input.orgId, userId, input.role, isPrimaryOrg, now]
+        );
+
+        return {
+          userId,
+          orgId: input.orgId,
+          email,
+          fullName,
+          role: input.role,
+          isActive,
+          createdAt: now,
+        };
+      }
+    );
+  }
+
+  public async verifyDatabaseMembership(params: {
+    authSubject: string;
+    requestedOrgId?: string;
+  }): Promise<DatabaseMembershipVerificationResult> {
+    const authUserId = deriveAuthUserUuidFromSubject(params.authSubject);
+    const lookupOrgId = params.requestedOrgId?.trim() || 'ORG-LOOKUP-PROBE';
+
+    const lookupCtx: RequestIsolationContext = {
+      orgId: lookupOrgId,
+      environmentScope: 'operational',
+      actorIdentity: `AuthVerifier (${params.authSubject})`,
+      actorRole: 'category_buyer',
+      identityResolutionMode: 'trusted_server_session',
+      simulationNotice: 'Database membership verification transaction',
+      authUserId: params.authSubject,
+    };
+
+    return executeTenantScopedTransaction(
+      this.pool,
+      lookupCtx,
+      { appRole: this.appRole, authUserId },
+      async (client) => {
+        const userRes = await client.query<{
+          id: string;
+          auth_user_id: string;
+          email: string;
+          full_name: string;
+          default_role: ProcurementRole;
+          is_active: boolean;
+          created_at: string;
+        }>(
+          `SELECT id, auth_user_id, email, full_name, default_role, is_active, created_at
+           FROM public.users
+           WHERE auth_user_id = $1
+           LIMIT 1`,
+          [authUserId]
+        );
+        const userRow = userRes.rows[0];
+        const userExists = Boolean(userRow);
+        const userIsActive = userRow ? Boolean(userRow.is_active) : false;
+
+        const membershipsRes = await client.query<{
+          user_id: string;
+          org_id: string;
+          email: string;
+          full_name: string;
+          role: ProcurementRole;
+          is_active: boolean;
+          is_primary_org: boolean;
+          created_at: string;
+        }>(
+          `SELECT
+             om.user_id,
+             om.org_id,
+             u.email,
+             u.full_name,
+             om.role,
+             u.is_active,
+             om.is_primary_org,
+             om.created_at
+           FROM public.organisation_memberships om
+           JOIN public.users u ON u.id = om.user_id
+           WHERE u.auth_user_id = $1
+           ORDER BY om.is_primary_org DESC, om.created_at ASC`,
+          [authUserId]
+        );
+
+        const mappedMemberships: UserMembershipEntity[] = membershipsRes.rows.map(
+          (r) => ({
+            userId: r.user_id,
+            orgId: r.org_id,
+            email: r.email,
+            fullName: r.full_name,
+            role: r.role,
+            isActive: Boolean(r.is_active),
+            createdAt: String(r.created_at),
+          })
+        );
+
+        const primaryMembership = mappedMemberships[0] ?? null;
+        const matchingMembership = params.requestedOrgId
+          ? mappedMemberships.find((m) => m.orgId === params.requestedOrgId) ?? null
+          : primaryMembership;
+
+        let orgExists = Boolean(matchingMembership);
+        let orgHasMembers = Boolean(matchingMembership);
+        if (params.requestedOrgId && !matchingMembership) {
+          const countRes = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt
+             FROM public.organisation_memberships
+             WHERE org_id = $1`,
+            [params.requestedOrgId]
+          );
+          const memberCount = Number(countRes.rows[0]?.cnt ?? 0);
+          orgHasMembers = memberCount > 0;
+          orgExists = orgHasMembers;
+        }
+
+        return {
+          userExists,
+          userIsActive,
+          orgExists,
+          orgHasMembers,
+          matchingMembership,
+          primaryMembership,
+        };
       }
     );
   }
@@ -1260,11 +1787,33 @@ export class PostgresDocumentVaultRepository implements IDocumentVaultRepository
   constructor(
     pool: IPostgresPool,
     appRole: string = 'procureiq_app',
-    objectStore?: IPrivateBinaryObjectStore
+    objectStore?: IPrivateBinaryObjectStore,
+    disallowInMemoryObjectStore: boolean = false
   ) {
     this.pool = pool;
     this.appRole = appRole;
-    this.objectStore = objectStore ?? new InMemoryPrivateBinaryObjectStore();
+    const resolvedStore = objectStore ?? new InMemoryPrivateBinaryObjectStore();
+    if (
+      disallowInMemoryObjectStore &&
+      resolvedStore.implementationName === 'InMemoryPrivateBinaryObjectStore'
+    ) {
+      throw new ApiError(
+        503,
+        'PRODUCTION_IN_MEMORY_STORAGE_FORBIDDEN',
+        'Production runtime cannot use InMemoryPrivateBinaryObjectStore for supplier documents. Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY for private bucket "supplier-documents-vault".'
+      );
+    }
+    this.objectStore = resolvedStore;
+  }
+
+  public getObjectStore(): IPrivateBinaryObjectStore {
+    return this.objectStore;
+  }
+
+  public getActiveObjectStoreImplementation():
+    | 'SupabasePrivateBinaryObjectStore'
+    | 'InMemoryPrivateBinaryObjectStore' {
+    return this.objectStore.implementationName;
   }
 
   public async saveDocumentAndVersion(
@@ -2815,7 +3364,8 @@ export class PostgresPhaseF2RepositoryRegistry
     this.documentVault = new PostgresDocumentVaultRepository(
       this.pool,
       this.appRole,
-      options.objectStore
+      options.objectStore,
+      Boolean(options.disallowInMemoryObjectStore)
     );
     this.extractions = new PostgresExtractionAndQuotationRepository(
       this.pool,
@@ -2837,6 +3387,12 @@ export class PostgresPhaseF2RepositoryRegistry
 
   public getAppRole(): string {
     return this.appRole;
+  }
+
+  public getActiveObjectStoreImplementation():
+    | 'SupabasePrivateBinaryObjectStore'
+    | 'InMemoryPrivateBinaryObjectStore' {
+    return this.documentVault.getActiveObjectStoreImplementation();
   }
 }
 
