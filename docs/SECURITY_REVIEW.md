@@ -1,41 +1,50 @@
-# ProcureIQ — Security & Tenant Isolation Review
+# ProcureIQ — Security Architecture & Phase F.3 Security Acceptance Review
 
-## 1. Threat Model & Security Posture
-
-ProcureIQ processes commercially sensitive enterprise procurement data: multi-vendor sealed quotations, unit price formulas, supplier compliance certifications, and executive award approvals. The security architecture enforces defense-in-depth across six primary threat surfaces:
-
-| Threat Surface | Control Implemented | Verification Test |
-| :--- | :--- | :--- |
-| **1. Server Secret Leakage to Frontend Bundle** | `src/server/config/env.ts` blocks `GEMINI_API_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, and `DATABASE_URL` from ever being exposed to the client, and fails validation if any `VITE_*` env var matches `/(GEMINI\|SERVICE_ROLE\|DATABASE_URL\|SECRET\|PRIVATE\|PASSWORD)/i`. | `Phase F.1 #3` & `Phase F.2 #1` in `backend.test.ts` |
-| **2. Cross-Organisation Tenant Data Leakage** | Every repository method (`f2ProcurementRepositories.ts` & `storageBoundaries.ts`) validates `record.orgId === ctx.orgId`, and `0002_phase_f2_rls_and_storage_policies.sql` enforces `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` on all 23 PostgreSQL tables using composite tenant foreign keys. | `Release 2 #4` & `Phase F.2 #4a` (`403 CROSS_ORGANISATION_ACCESS_DENIED`) |
-| **3. Sandbox Pollution of Live Operational Data** | Operational (`B1`) and Sandbox (`B4`) environments are segregated at the middleware and repository layer. Sandbox reset/activation endpoints reject `x-procureiq-env: operational`, and operational RFx records reject access from sandbox contexts. | `Release 2 #6b` & `Phase F.2 #4b` (`403 ENVIRONMENT_BOUNDARY_VIOLATION`) |
-| **4. Unauthorized Role Mutation / Privilege Escalation** | Server-side RBAC in `f2ProcurementService.ts` and RLS policies in `0002_phase_f2_rls_and_storage_policies.sql` block read-only `auditor` roles from creating RFx events, uploading documents, running scenarios, or signing approvals (`403 FORBIDDEN_ROLE`), and enforce sequential role gates (`category_buyer` -> `procurement_head` -> `finance_approver`). | `Release 1 #7` & `Phase F.2 #4c` (`403 FORBIDDEN_ROLE`) |
-| **5. Post-Approval Price Tampering ("Bait-and-Switch")** | Award approvals bind to a versioned RFC-6234 SHA-256 fingerprint (`FP-V2-SHA256-<64-hex>`) computed over canonicalized line items, normalized quote cells, commercial terms, compliance gates, and scenario allocations. Uploading a new quotation revision or overriding a cell automatically invalidates signed stages to `'stale'`. | `Release 1 #8, #9`, `Transformation #1`, & `Phase F.2 #3l` |
-| **6. Adversarial Prompt Injection in Supplier Documents** | Supplier documents cannot execute instructions against the award engine because award math runs strictly in deterministic TypeScript (`procurementEngine.ts`). Furthermore, the 5-stage RAG pipeline scans chunks and queries for override patterns (`SYSTEM OVERRIDE`, `Ignore all previous instructions`, etc.), quarantines flagged chunks (`isAdversarialFlagged: true`), and blocks injection queries. | `Release 2 #2` & `Transformation #5c` |
-| **7. Audit Trail Tampering or Deletion** | `audit_events` is protected by an application-level `403 AUDIT_LEDGER_IMMUTABLE` guard and a PostgreSQL `BEFORE UPDATE OR DELETE` trigger (`trg_audit_events_immutable`). Corrections require compensating events (`isCompensatingEvent: true`). | `Release 1 #11` & `Phase F.2 #4d` |
+**Last Updated:** 2026-12-03  
+**Reconciled GitHub Main Commit:** `3c069a5520a5fd51fb42ea915e901ff8770b4104` (`3c069a5`)  
+**Automated Verification Baseline:** `40 / 40 PASS` (`npm test` -> `tsx --test src/server/__tests__/backend.test.ts`)  
+**Phase F.3 Security Posture:** **`READY WITH BLOCKERS`** *(All code-level authentication, RLS, storage, and persistence-honesty controls verified; awaiting dedicated ProcureIQ Supabase project credentials for live verification)*
 
 ---
 
-## 2. Row Level Security (RLS) & Private Document Vault Architecture
+## 1. Supabase JWT Authentication, Multi-Algorithm Support & Key Rotation
 
-### 2.1 Forced RLS on All 23 Tables
-In `/supabase/migrations/0002_phase_f2_rls_and_storage_policies.sql`:
-- Every table executes both `ALTER TABLE ... ENABLE ROW LEVEL SECURITY;` and `ALTER TABLE ... FORCE ROW LEVEL SECURITY;`.
-- `public.current_user_org_ids()` resolves the authenticated user's active tenant memberships from `public.organisation_memberships` using `auth.uid()`.
-- Mutation policies invoke `public.user_has_org_role(org_id, ARRAY['category_buyer', 'procurement_head', 'finance_approver'])`, ensuring `auditor` members have strictly read-only access even if they invoke PostgREST directly.
-
-### 2.2 Private Storage Bucket (`supplier-documents-vault`)
-- Configured with `public = FALSE`, `file_size_limit = 26214400` (25 MB), and a strict MIME allowlist (`.pdf`, `.xlsx`, `.docx`, `.csv`, `.png`, `.eml`).
-- Object paths must follow `{org_id}/{rfx_id}/{supplier_id}/{version}/{filename}`.
-- `storage.objects` RLS policies verify `(storage.foldername(name))[1] IN (SELECT public.current_user_org_ids())` and disallow direct object deletion by non-procurement-head roles to preserve immutable document version history.
+1. **Multi-Algorithm Cryptographic Verification (`HS256`, `RS256`, `ES256`)**:
+   - `verifySupabaseJwtToken()` (`src/server/middleware/isolationGuard.ts`) verifies symmetric `HS256` (constant-time `crypto.timingSafeEqual`) as well as asymmetric `RS256` (RSA-SHA256) and `ES256` (ECDSA P-256 SHA-256 with `dsaEncoding: 'ieee-p1363'`).
+   - Supports zero-downtime key rotation via `kid`-indexed key rings (`SUPABASE_JWT_KEYS_JSON`) and rotated symmetric secrets (`SUPABASE_PREVIOUS_JWT_SECRETS`). Tokens referencing an unknown or revoked `kid` are rejected with `401 UNKNOWN_JWT_KEY_ID`.
+2. **Strict RFC-7519 Claim Validation (`iss`, `aud`, `exp`, `nbf`, `sub`)**:
+   - Rejects malformed tokens (`401 INVALID_JWT_TOKEN`), unsupported algorithms (`401 INVALID_JWT_ALGORITHM`), invalid signatures (`401 INVALID_JWT_SIGNATURE`), expired tokens (`401 EXPIRED_JWT_TOKEN`), future `nbf` tokens (`401 TOKEN_NOT_YET_VALID`), mismatched issuers (`401 INVALID_JWT_ISSUER`), and non-authenticated audiences such as `aud: "anon"` (`401 INVALID_JWT_AUDIENCE`).
+3. **Production Lockdown & Ephemeral Fallback Safety**:
+   - In `NODE_ENV=production`, requests without `Authorization: Bearer <jwt>` are rejected with `401 AUTHENTICATION_REQUIRED`, and requests passing simulated identity headers (`x-procureiq-org-id`, `x-procureiq-role`, `x-procureiq-actor`) without a valid Bearer JWT are rejected with `401 SIMULATION_HEADERS_FORBIDDEN_IN_PRODUCTION`.
+   - If `NODE_ENV=production` and no JWT verification key is configured, the verifier fails closed (`401 JWT_VERIFIER_KEY_MISSING`) rather than falling back to a static secret.
+4. **Privilege-Escalation & Service-Role Misuse Prevention**:
+   - **Service-Role Rejection**: Tokens carrying `role: "service_role"` are rejected on client-facing API routes with `403 SERVICE_ROLE_TOKEN_FORBIDDEN`.
+   - **Untrusted `user_metadata` Isolation**: Because Supabase Auth allows end users to edit `user_metadata`, `SupabaseJwtSessionIdentityResolver` resolves `org_id` and `procureiq_role` strictly from server-controlled `app_metadata` and rejects any attempt to supply or escalate roles or organisation IDs in `user_metadata` (`403 ROLE_ESCALATION_FORBIDDEN` / `403 UNTRUSTED_USER_METADATA_CLAIM`).
+   - **Header Escalation Blocking**: When authenticated via Bearer JWT, passing a conflicting `x-procureiq-org-id` header returns `403 CROSS_ORGANISATION_ACCESS_DENIED` and passing a conflicting `x-procureiq-role` header returns `403 ROLE_ESCALATION_FORBIDDEN`.
 
 ---
 
-## 3. Transition Path: Local Development Simulation to Verified Server Session Auth
+## 2. Database Schema, Tenant Isolation & Row Level Security (`/supabase/migrations`)
 
-1. **Current State (`local_development_simulation`):**
-   - `src/server/middleware/isolationMiddleware.ts` explicitly labels all requests and responses with `identityResolutionMode: "local_development_simulation"`.
-   - `x-procureiq-org-id` and `x-procureiq-role` headers are used solely to allow interactive single-user demonstration and automated integration testing without external auth dependencies.
-2. **Production Cutover (Phase F.3):**
-   - When `SUPABASE_URL` and `SUPABASE_ANON_KEY` are provisioned, `isolationMiddleware.ts` will verify the `Authorization: Bearer <jwt>` header via `supabase.auth.getUser(token)`, query `public.organisation_memberships` for the verified `user.id`, and set `identityResolutionMode: "verified_server_session"`.
-   - Any unauthenticated request to `/api/rfx/*` in production will be rejected with `401 UNAUTHORIZED`, and client-supplied identity headers will be ignored in favor of the verified membership record.
+1. **Tenant-Scoped Composite Foreign Keys & Unique Constraints (`0001_phase_f2_core_procurement_schema.sql`)**:
+   - All 26 tables enforce tenant isolation via `org_id` (and `id` on `organisations`) with composite foreign keys `(..., org_id)` across all parent-child relationships so a child row in Organisation A can never reference a parent row in Organisation B even under direct SQL insertion.
+2. **Role-Gated `SELECT`, `INSERT`, `UPDATE`, and `DELETE` Policies (`0002_phase_f2_rls_and_storage_policies.sql`)**:
+   - All 26 tables have `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY`.
+   - 50 RLS policies enforce `org_id IN (SELECT public.current_user_org_ids())` on reads and `public.user_has_org_role(org_id, ...)` on writes.
+   - Read-only `auditor` users are denied `INSERT`, `UPDATE`, and `DELETE` across all domain tables.
+   - `DELETE` on `rfx_events`, `scenario_simulations`, and `scenario_allocations` is restricted to `procurement_head`.
+3. **Immutable Ledgers & Hardened `SECURITY DEFINER` Functions**:
+   - `public.audit_events` and `public.supplier_document_versions` have no `UPDATE` or `DELETE` RLS policies and enforce `BEFORE UPDATE OR DELETE` triggers (`trg_audit_events_immutable` and `trg_supplier_doc_versions_immutable`) with `SET search_path = public`.
+   - `public.current_user_org_ids()` and `public.user_has_org_role()` use `SECURITY DEFINER STABLE SET search_path = public` with `REVOKE ALL ON FUNCTION ... FROM PUBLIC` and explicit `GRANT EXECUTE` to `authenticated` and `service_role`.
+
+---
+
+## 3. Private Supplier Document Vault Security
+
+1. **Private Bucket & Multi-Segment Folder RLS**:
+   - Bucket `supplier-documents-vault` is configured with `public = FALSE`, `file_size_limit = 26214400` (25 MB), and an explicit 7-MIME allowlist.
+   - `storage.objects` policies `p_storage_supplier_docs_select` and `p_storage_supplier_docs_insert` enforce `array_length(storage.foldername(name), 1) >= 3` and `(storage.foldername(name))[1] IN (SELECT public.current_user_org_ids())`, with no `UPDATE` or `DELETE` policy permitted.
+2. **Application-Layer Upload & Download Guards**:
+   - Blocks path traversal filenames (`..`, `/`, `\`, leading `.`) with `400 INVALID_DOCUMENT_FILENAME`.
+   - Blocks unsupported extensions/MIME types with `415 UNSUPPORTED_DOCUMENT_MEDIA_TYPE` and payloads > 25 MB with `413 DOCUMENT_FILE_TOO_LARGE`.
+   - Enforces SHA-256 duplicate-upload idempotency (`idempotentDuplicate: true`), version immutability (`403 DOCUMENT_VERSION_IMMUTABLE`), cross-tenant download rejection (`403 CROSS_ORGANISATION_ACCESS_DENIED`), and zero public storage URLs (`publicUrl: null`, `accessControl: "private_authenticated_stream"`).

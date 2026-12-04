@@ -1,37 +1,39 @@
-# ProcureIQ — Engineering Implementation Roadmap
+# ProcureIQ — Implementation Roadmap & Phase F.3 Cutover Plan
 
-## 1. Completed Milestones
-
-| Milestone | Status | Verification Summary |
-| :--- | :--- | :--- |
-| **Release 1 — Deterministic Procurement Core & Governance** | **COMPLETED** | 11/11 deterministic engine tests passing (UoM conversion, FX conversion, mandatory quality gates, multi-page conflict blocking, sequential 3-stage sign-off, stale approval invalidation, compensating audit trail). |
-| **Release 2 — Integrated Procurement Sandbox & 6 Logical Storage Boundaries** | **COMPLETED** | 6/6 sandbox & isolation tests passing (6 curated scenarios `SBX-HYD-001`..`SBX-ADV-006`, seeded PRNG parametric generator, ground-truth assertion engine, B1–B6 tenant/environment isolation). |
-| **Release 3 — Full Product Transformation (UI/UX, Binary Docs, 10-Domain Factory, 5-Stage Hybrid RAG)** | **COMPLETED** | 5/5 transformation tests passing (Light/Dark Linear/Stripe/Vercel UI, RFC-6234 SHA-256 v2 award fingerprinting, genuine `.xlsx`/`.docx`/`.pdf`/`.png`/`.csv`/`.eml` generation & round-trip ingestion, 10 procurement domains, 10,000+ chunk scalability benchmark, 5-stage Hybrid BM25+Vector+RRF RAG with citation verification & adversarial quarantine). |
-| **Phase F.1 — Backend Foundation & Persistence Honesty Reconciliation** | **COMPLETED** | 8/8 F.1 tests + reconciliation tests passing (Express + Vite middleware server, strict `VITE_*` secret leak blocking, schema-verified `/api/health` probe that never reports Supabase as connected unless `organisations` is verified). |
-| **Phase F.2 — Relational Database Schema Migrations, Repositories & Operational API Workflows** | **COMPLETED** | Forward-only SQL migrations (`0001` & `0002`) covering 23 tables with composite tenant FKs, forced RLS, append-only audit trigger, and private storage bucket; repository-backed `/api/context` and `/api/rfx/*` workflows verified end-to-end (`34/34` total tests passing). |
+**Last Updated:** 2026-12-03  
+**Reconciled GitHub Main Commit:** `3c069a5520a5fd51fb42ea915e901ff8770b4104` (`3c069a5`)  
+**Current Milestone:** Phase F.3 Remediation & Acceptance Gate Complete (`READY WITH BLOCKERS` — 40 / 40 automated tests passing; awaiting dedicated ProcureIQ Supabase credentials)
 
 ---
 
-## 2. Next Engineering Milestone: Phase F.3 — Live Supabase Auth & Persistent PostgreSQL Cutover
+## Milestone Status & Reconciled Test Baseline
 
-Once the repository owner provides a development Supabase project (`SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `DATABASE_URL`), execute Phase F.3 in four steps:
+| Phase | Milestone Name | Status | Reconciled Test Suite Count (`src/server/__tests__/backend.test.ts`) |
+| :--- | :--- | :--- | :--- |
+| **Phase F.1** | Backend Foundation, Env Validation, Secret Guard & Honest `/api/health` | **COMPLETED** | 8 / 8 tests passing (Suites 1–4) |
+| **Release 1** | Core Deterministic Procurement Engine & Sequential Approvals | **COMPLETED** | 11 / 11 tests passing (Suite 5) |
+| **Release 2** | Integrated Procurement Sandbox, 6 Scenarios & 6 Logical Boundaries | **COMPLETED** | 6 / 6 tests passing (Suite 6) |
+| **Release 3** | UI/UX Modernisation, 6-Format Document Pipeline, 10-Domain Factory & 5-Stage RAG | **COMPLETED** | 5 / 5 tests passing (Suite 7) |
+| **Phase F.2** | 26-Table PostgreSQL/RLS Migrations & 10 Operational API Workflows | **COMPLETED (In-Memory Runtime + Static SQL Migrations)** | 4 / 4 tests passing (Suite 8) |
+| **Phase F.3 Prep & Remediation** | Multi-Alg JWT (`HS256`/`RS256`/`ES256`) + `kid` Rotation, Storage MIME/Size/Immutability Guards & 4-State Persistence Truth Table | **COMPLETED (`READY WITH BLOCKERS`)** | 6 / 6 tests passing (Suite 9) — **40 / 40 Total** |
+| **Phase F.3 Live Cutover** | Live Supabase Auth & Persistent PostgreSQL + Storage Cutover | **BLOCKED ON CREDENTIALS (`BLK-F3-01`)** | 0 live DB tests executed — pending dedicated ProcureIQ Supabase project |
 
-### Step F.3.1 — Apply Forward-Only SQL Migrations
-1. Run `/supabase/migrations/0001_phase_f2_core_procurement_schema.sql` and `/supabase/migrations/0002_phase_f2_rls_and_storage_policies.sql` against the target Supabase PostgreSQL instance.
-2. Verify that `GET /api/health` transitions to:
-   - `database.status: "CONNECTED"`
-   - `database.schemaVerified: true`
-   - `database.persistentStorageActive: true`
-   - `database.activeStorageEngine: "supabase_postgres"`
+---
 
-### Step F.3.2 — Activate PostgreSQL Repository Adapter (`SupabasePhaseF2RepositoryRegistry`)
-1. Implement the `IPhaseF2RepositoryRegistry` interface (`src/server/repositories/f2ProcurementRepositories.ts`) using parameterized PostgreSQL queries / Supabase client calls scoped to the caller's verified JWT context so PostgreSQL RLS policies execute natively on every query.
-2. Retain `InMemoryPhaseF2RepositoryRegistry` solely for unit/CI tests when `NODE_ENV=test`.
+## Phase F.3 Live Cutover Execution Plan (Upon Owner Credential Authorization)
 
-### Step F.3.3 — Cut Over Identity Resolution Middleware to Verified Supabase JWTs
-1. Update `src/server/middleware/isolationMiddleware.ts` to validate `Authorization: Bearer <access_token>` against Supabase Auth and resolve `(userId, orgId, actorRole)` from `public.organisation_memberships`.
-2. Switch `identityResolutionMode` to `"verified_server_session"` when authenticated via JWT, and disable `local_development_simulation` header fallback when `NODE_ENV === "production"`.
+Once the project owner provides dedicated ProcureIQ Supabase credentials (`SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_JWT_SECRET` or `SUPABASE_JWT_KEYS_JSON` + `SUPABASE_JWT_ISSUER`, and `DATABASE_URL`), execute the following four steps:
 
-### Step F.3.4 — Connect Private Storage Bucket (`supplier-documents-vault`)
-1. Wire `POST /api/rfx/:rfxId/documents` to upload the raw binary buffer to Supabase Storage bucket `supplier-documents-vault` at `storageObjectPath` (`{org_id}/{rfx_id}/{supplier_id}/v{version}/{filename}`) before recording the `supplier_document_versions` row.
-2. Expose short-lived signed download URLs (`createSignedUrl(path, 60)`) for authorized tenant members.
+### Step 1 — Apply Forward-Only SQL Migrations (`0001` & `0002`)
+1. Execute `/supabase/migrations/0001_phase_f2_core_procurement_schema.sql` and `/supabase/migrations/0002_phase_f2_rls_and_storage_policies.sql` against the dedicated ProcureIQ PostgreSQL database.
+2. Verify all 26 tables, composite `(..., org_id)` foreign keys, immutability triggers (`trg_audit_events_immutable`, `trg_supplier_doc_versions_immutable`), 50 RLS policies, and private storage bucket `supplier-documents-vault` in `information_schema` and `pg_policies`.
+
+### Step 2 — Bind `PostgresPhaseF2RepositoryRegistry`
+1. Implement PostgreSQL-backed repositories conforming to `IPhaseF2RepositoryRegistry` (`src/server/repositories/f2ProcurementRepositories.ts`) and bind `SupabasePostgresAdapter` with `{ postgresRepositoryBound: true, readWriteVerified: true }` once startup read/write verification succeeds.
+2. Verify `GET /api/health` transitions cleanly from State 1 (`NOT_CONFIGURED` / `in_memory_ephemeral`) to State 4 (`CONNECTED` / `supabase_postgres_persistent`).
+
+### Step 3 — Connect Live Database Membership Verification to `SupabaseJwtSessionIdentityResolver`
+1. After cryptographic JWT verification (`verifySupabaseJwtToken` with `HS256`/`RS256`/`ES256` and `kid` key rotation), query `public.organisation_memberships` for `user_id = sub` to confirm active organisation membership and role in PostgreSQL.
+
+### Step 4 — Execute Live PostgreSQL & Supabase Storage Integration Suite
+1. Run end-to-end live database tests verifying process-restart persistence, PostgreSQL RLS enforcement under tenant-scoped JWTs, transactional 3-stage award approvals (`SELECT ... FOR UPDATE`), and private document upload/download against `supplier-documents-vault`.

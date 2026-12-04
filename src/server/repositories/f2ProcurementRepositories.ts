@@ -170,18 +170,37 @@ export interface AwardRecommendationEntity {
   updatedAt: string;
 }
 
+export type MaybePromise<T> = T | Promise<T>;
+
 // Repository Interfaces
 export interface IOrganisationRepository {
-  ensureOrganisation(ctx: RequestIsolationContext, name?: string): OrganisationEntity;
-  getOrganisation(ctx: RequestIsolationContext, orgId: string): OrganisationEntity | null;
-  listMemberships(ctx: RequestIsolationContext): UserMembershipEntity[];
+  ensureOrganisation(
+    ctx: RequestIsolationContext,
+    name?: string
+  ): MaybePromise<OrganisationEntity>;
+  getOrganisation(
+    ctx: RequestIsolationContext,
+    orgId: string
+  ): MaybePromise<OrganisationEntity | null>;
+  listMemberships(
+    ctx: RequestIsolationContext
+  ): MaybePromise<UserMembershipEntity[]>;
 }
 
 export interface IRfxEventRepository {
-  createRfxEvent(ctx: RequestIsolationContext, rfx: RfxEventEntity): RfxEventEntity;
-  updateRfxEvent(ctx: RequestIsolationContext, rfx: RfxEventEntity): RfxEventEntity;
-  getRfxEvent(ctx: RequestIsolationContext, rfxId: string): RfxEventEntity | null;
-  listRfxEvents(ctx: RequestIsolationContext): RfxEventEntity[];
+  createRfxEvent(
+    ctx: RequestIsolationContext,
+    rfx: RfxEventEntity
+  ): MaybePromise<RfxEventEntity>;
+  updateRfxEvent(
+    ctx: RequestIsolationContext,
+    rfx: RfxEventEntity
+  ): MaybePromise<RfxEventEntity>;
+  getRfxEvent(
+    ctx: RequestIsolationContext,
+    rfxId: string
+  ): MaybePromise<RfxEventEntity | null>;
+  listRfxEvents(ctx: RequestIsolationContext): MaybePromise<RfxEventEntity[]>;
 }
 
 export interface IDocumentVaultRepository {
@@ -190,65 +209,72 @@ export interface IDocumentVaultRepository {
     doc: SupplierDocumentEntity,
     version: SupplierDocumentVersionEntity,
     rawBytes: Uint8Array
-  ): void;
-  getDocument(ctx: RequestIsolationContext, documentId: string): SupplierDocumentEntity | null;
-  listDocumentsForRfx(ctx: RequestIsolationContext, rfxId: string): SupplierDocumentEntity[];
+  ): MaybePromise<void>;
+  getDocument(
+    ctx: RequestIsolationContext,
+    documentId: string
+  ): MaybePromise<SupplierDocumentEntity | null>;
+  listDocumentsForRfx(
+    ctx: RequestIsolationContext,
+    rfxId: string
+  ): MaybePromise<SupplierDocumentEntity[]>;
   listVersionsForDocument(
     ctx: RequestIsolationContext,
     documentId: string
-  ): SupplierDocumentVersionEntity[];
+  ): MaybePromise<SupplierDocumentVersionEntity[]>;
   getPrivateVersionBytes(
     ctx: RequestIsolationContext,
     documentVersionId: string
-  ): Uint8Array | null;
+  ): MaybePromise<Uint8Array | null>;
+  attemptIllegalVersionMutationOrDelete(versionId: string): never;
 }
 
 export interface IExtractionAndQuotationRepository {
   saveExtractionJob(
     ctx: RequestIsolationContext,
     job: DocumentExtractionJobEntity
-  ): DocumentExtractionJobEntity;
+  ): MaybePromise<DocumentExtractionJobEntity>;
   getExtractionJob(
     ctx: RequestIsolationContext,
     rfxId: string,
     jobId: string
-  ): DocumentExtractionJobEntity | null;
+  ): MaybePromise<DocumentExtractionJobEntity | null>;
   listExtractionJobsForRfx(
     ctx: RequestIsolationContext,
     rfxId: string
-  ): DocumentExtractionJobEntity[];
+  ): MaybePromise<DocumentExtractionJobEntity[]>;
   saveExtractedQuotation(
     ctx: RequestIsolationContext,
     quotation: ExtractedQuotationEntity
-  ): ExtractedQuotationEntity;
+  ): MaybePromise<ExtractedQuotationEntity>;
   listExtractedQuotationsForRfx(
     ctx: RequestIsolationContext,
     rfxId: string
-  ): ExtractedQuotationEntity[];
+  ): MaybePromise<ExtractedQuotationEntity[]>;
   saveChunksForRfx(
     ctx: RequestIsolationContext,
     rfxId: string,
     chunks: DocumentChunkRecord[]
-  ): void;
+  ): MaybePromise<void>;
 }
 
 export interface IScenarioAndAwardRepository {
   saveScenarioSimulation(
     ctx: RequestIsolationContext,
     simulation: ScenarioSimulationEntity
-  ): ScenarioSimulationEntity;
+  ): MaybePromise<ScenarioSimulationEntity>;
   listScenarioSimulationsForRfx(
     ctx: RequestIsolationContext,
     rfxId: string
-  ): ScenarioSimulationEntity[];
+  ): MaybePromise<ScenarioSimulationEntity[]>;
   saveAwardRecommendation(
     ctx: RequestIsolationContext,
     recommendation: AwardRecommendationEntity
-  ): AwardRecommendationEntity;
+  ): MaybePromise<AwardRecommendationEntity>;
   getAwardRecommendationForRfx(
     ctx: RequestIsolationContext,
     rfxId: string
-  ): AwardRecommendationEntity | null;
+  ): MaybePromise<AwardRecommendationEntity | null>;
 }
 
 export interface IAppendOnlyAuditRepository {
@@ -259,11 +285,15 @@ export interface IAppendOnlyAuditRepository {
       environmentScope: EnvironmentScope;
       rfxId?: string;
     }
-  ): AuditLogEntry & { orgId: string; environmentScope: EnvironmentScope; rfxId?: string };
+  ): MaybePromise<
+    AuditLogEntry & { orgId: string; environmentScope: EnvironmentScope; rfxId?: string }
+  >;
   listEventsForRfx(
     ctx: RequestIsolationContext,
     rfxId: string
-  ): Array<AuditLogEntry & { orgId: string; environmentScope: EnvironmentScope; rfxId?: string }>;
+  ): MaybePromise<
+    Array<AuditLogEntry & { orgId: string; environmentScope: EnvironmentScope; rfxId?: string }>
+  >;
   attemptIllegalMutationOrDelete(eventId: string): never;
 }
 
@@ -446,6 +476,18 @@ class InMemoryDocumentVaultRepository implements IDocumentVaultRepository {
         'Cannot store an empty 0-byte document in the Supplier Document Vault.'
       );
     }
+    if (this.versions.has(version.id)) {
+      this.attemptIllegalVersionMutationOrDelete(version.id);
+    }
+    const conflictingVersionNumber = Array.from(this.versions.values()).find(
+      (v) =>
+        v.orgId === version.orgId &&
+        v.documentId === version.documentId &&
+        v.versionNumber === version.versionNumber
+    );
+    if (conflictingVersionNumber) {
+      this.attemptIllegalVersionMutationOrDelete(conflictingVersionNumber.id);
+    }
     this.docs.set(doc.id, structuredClone(doc));
     this.versions.set(version.id, structuredClone(version));
     this.privateObjectBytes.set(version.id, new Uint8Array(rawBytes));
@@ -506,6 +548,14 @@ class InMemoryDocumentVaultRepository implements IDocumentVaultRepository {
     });
     const bytes = this.privateObjectBytes.get(documentVersionId);
     return bytes ? new Uint8Array(bytes) : null;
+  }
+
+  public attemptIllegalVersionMutationOrDelete(versionId: string): never {
+    throw new ApiError(
+      403,
+      'DOCUMENT_VERSION_IMMUTABLE',
+      `supplier_document_versions is an append-only immutable version ledger; UPDATE and DELETE on version "${versionId}" are prohibited by database trigger prevent_document_version_mutation().`
+    );
   }
 }
 

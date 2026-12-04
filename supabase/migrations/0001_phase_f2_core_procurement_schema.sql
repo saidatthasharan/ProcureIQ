@@ -299,6 +299,8 @@ CREATE TABLE IF NOT EXISTS public.supplier_document_versions (
   id TEXT NOT NULL,
   org_id TEXT NOT NULL REFERENCES public.organisations(id) ON DELETE CASCADE,
   document_id TEXT NOT NULL,
+  rfx_id TEXT NOT NULL,
+  supplier_id TEXT NOT NULL,
   version_number INTEGER NOT NULL CHECK (version_number >= 1),
   file_name TEXT NOT NULL,
   mime_type TEXT NOT NULL,
@@ -312,8 +314,25 @@ CREATE TABLE IF NOT EXISTS public.supplier_document_versions (
   CONSTRAINT uq_doc_version_id_org UNIQUE (id, org_id),
   CONSTRAINT fk_doc_versions_parent FOREIGN KEY (document_id, org_id)
     REFERENCES public.supplier_documents(id, org_id) ON DELETE CASCADE,
-  CONSTRAINT uq_document_version_number UNIQUE (org_id, document_id, version_number)
+  CONSTRAINT uq_document_version_number UNIQUE (org_id, document_id, version_number),
+  CONSTRAINT uq_document_version_content_idempotency UNIQUE (org_id, rfx_id, supplier_id, sha256_content_hash)
 );
+
+-- Prevent UPDATE or DELETE on supplier_document_versions (Immutable Version Lineage)
+CREATE OR REPLACE FUNCTION public.prevent_document_version_mutation()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+BEGIN
+  RAISE EXCEPTION 'supplier_document_versions is an append-only immutable version ledger; UPDATE and DELETE are prohibited.';
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_supplier_doc_versions_immutable ON public.supplier_document_versions;
+CREATE TRIGGER trg_supplier_doc_versions_immutable
+BEFORE UPDATE OR DELETE ON public.supplier_document_versions
+FOR EACH ROW EXECUTE FUNCTION public.prevent_document_version_mutation();
 
 CREATE TABLE IF NOT EXISTS public.document_extraction_jobs (
   id TEXT NOT NULL,
@@ -335,6 +354,10 @@ CREATE TABLE IF NOT EXISTS public.document_extraction_jobs (
   CONSTRAINT uq_extraction_job_id_org UNIQUE (id, org_id),
   CONSTRAINT fk_ext_job_rfx FOREIGN KEY (rfx_id, org_id)
     REFERENCES public.rfx_events(id, org_id) ON DELETE CASCADE,
+  CONSTRAINT fk_ext_job_supplier FOREIGN KEY (supplier_id, org_id)
+    REFERENCES public.suppliers(id, org_id) ON DELETE CASCADE,
+  CONSTRAINT fk_ext_job_document FOREIGN KEY (document_id, org_id)
+    REFERENCES public.supplier_documents(id, org_id) ON DELETE CASCADE,
   CONSTRAINT fk_ext_job_doc_version FOREIGN KEY (document_version_id, org_id)
     REFERENCES public.supplier_document_versions(id, org_id) ON DELETE CASCADE
 );
@@ -359,8 +382,13 @@ CREATE TABLE IF NOT EXISTS public.document_chunks (
   is_test_approximation_embedding BOOLEAN NOT NULL DEFAULT TRUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (id, org_id),
+  CONSTRAINT fk_doc_chunks_rfx FOREIGN KEY (rfx_id, org_id)
+    REFERENCES public.rfx_events(id, org_id) ON DELETE CASCADE,
+  CONSTRAINT fk_doc_chunks_supplier FOREIGN KEY (supplier_id, org_id)
+    REFERENCES public.suppliers(id, org_id) ON DELETE CASCADE,
   CONSTRAINT fk_doc_chunks_version FOREIGN KEY (document_version_id, org_id)
-    REFERENCES public.supplier_document_versions(id, org_id) ON DELETE CASCADE
+    REFERENCES public.supplier_document_versions(id, org_id) ON DELETE CASCADE,
+  CONSTRAINT uq_document_chunk_version_idx UNIQUE (org_id, document_version_id, chunk_index)
 );
 
 -- ----------------------------------------------------------------------------
@@ -383,7 +411,11 @@ CREATE TABLE IF NOT EXISTS public.unit_conversion_rules (
   verified_at TIMESTAMPTZ,
   PRIMARY KEY (id, org_id, rfx_id),
   CONSTRAINT fk_ucr_rfx FOREIGN KEY (rfx_id, org_id)
-    REFERENCES public.rfx_events(id, org_id) ON DELETE CASCADE
+    REFERENCES public.rfx_events(id, org_id) ON DELETE CASCADE,
+  CONSTRAINT fk_ucr_supplier FOREIGN KEY (supplier_id, org_id)
+    REFERENCES public.suppliers(id, org_id) ON DELETE CASCADE,
+  CONSTRAINT fk_ucr_item FOREIGN KEY (item_id, org_id, rfx_id)
+    REFERENCES public.rfx_line_items(id, org_id, rfx_id) ON DELETE CASCADE
 );
 
 -- ----------------------------------------------------------------------------
@@ -408,7 +440,9 @@ CREATE TABLE IF NOT EXISTS public.extracted_quotations (
   CONSTRAINT fk_eq_supplier FOREIGN KEY (supplier_id, org_id)
     REFERENCES public.suppliers(id, org_id) ON DELETE CASCADE,
   CONSTRAINT fk_eq_doc_version FOREIGN KEY (document_version_id, org_id)
-    REFERENCES public.supplier_document_versions(id, org_id) ON DELETE CASCADE
+    REFERENCES public.supplier_document_versions(id, org_id) ON DELETE CASCADE,
+  CONSTRAINT fk_eq_extraction_job FOREIGN KEY (extraction_job_id, org_id)
+    REFERENCES public.document_extraction_jobs(id, org_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS public.quotation_line_items (
@@ -444,7 +478,9 @@ CREATE TABLE IF NOT EXISTS public.quotation_line_items (
     REFERENCES public.extracted_quotations(id, org_id) ON DELETE CASCADE,
   CONSTRAINT fk_qli_item FOREIGN KEY (item_id, org_id, rfx_id)
     REFERENCES public.rfx_line_items(id, org_id, rfx_id) ON DELETE CASCADE,
-  CONSTRAINT uq_quotation_cell UNIQUE (org_id, rfx_id, item_id, supplier_id)
+  CONSTRAINT fk_qli_supplier FOREIGN KEY (supplier_id, org_id)
+    REFERENCES public.suppliers(id, org_id) ON DELETE CASCADE,
+  CONSTRAINT uq_quotation_cell UNIQUE (org_id, quotation_id, item_id)
 );
 
 -- ----------------------------------------------------------------------------
@@ -470,7 +506,9 @@ CREATE TABLE IF NOT EXISTS public.extraction_exceptions (
   resolved_at TIMESTAMPTZ,
   PRIMARY KEY (id, org_id, rfx_id),
   CONSTRAINT fk_exc_rfx FOREIGN KEY (rfx_id, org_id)
-    REFERENCES public.rfx_events(id, org_id) ON DELETE CASCADE
+    REFERENCES public.rfx_events(id, org_id) ON DELETE CASCADE,
+  CONSTRAINT fk_exc_supplier FOREIGN KEY (supplier_id, org_id)
+    REFERENCES public.suppliers(id, org_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS public.vendor_clarifications (
@@ -488,7 +526,9 @@ CREATE TABLE IF NOT EXISTS public.vendor_clarifications (
   responded_at TIMESTAMPTZ,
   PRIMARY KEY (id, org_id),
   CONSTRAINT fk_clarif_rfx FOREIGN KEY (rfx_id, org_id)
-    REFERENCES public.rfx_events(id, org_id) ON DELETE CASCADE
+    REFERENCES public.rfx_events(id, org_id) ON DELETE CASCADE,
+  CONSTRAINT fk_clarif_supplier FOREIGN KEY (supplier_id, org_id)
+    REFERENCES public.suppliers(id, org_id) ON DELETE CASCADE
 );
 
 -- ----------------------------------------------------------------------------
@@ -536,7 +576,10 @@ CREATE TABLE IF NOT EXISTS public.scenario_allocations (
   savings_inr NUMERIC(18, 4) NOT NULL,
   allocation_reason TEXT NOT NULL,
   CONSTRAINT fk_scen_alloc_sim FOREIGN KEY (scenario_id, org_id)
-    REFERENCES public.scenario_simulations(id, org_id) ON DELETE CASCADE
+    REFERENCES public.scenario_simulations(id, org_id) ON DELETE CASCADE,
+  CONSTRAINT fk_scen_alloc_item FOREIGN KEY (item_id, org_id, rfx_id)
+    REFERENCES public.rfx_line_items(id, org_id, rfx_id) ON DELETE CASCADE,
+  CONSTRAINT uq_scenario_item_allocation UNIQUE (org_id, scenario_id, item_id)
 );
 
 -- ----------------------------------------------------------------------------
@@ -559,7 +602,9 @@ CREATE TABLE IF NOT EXISTS public.award_recommendations (
   PRIMARY KEY (id, org_id),
   CONSTRAINT uq_award_rec_rfx UNIQUE (org_id, rfx_id),
   CONSTRAINT fk_award_rec_rfx FOREIGN KEY (rfx_id, org_id)
-    REFERENCES public.rfx_events(id, org_id) ON DELETE CASCADE
+    REFERENCES public.rfx_events(id, org_id) ON DELETE CASCADE,
+  CONSTRAINT fk_award_rec_scenario FOREIGN KEY (scenario_id, org_id)
+    REFERENCES public.scenario_simulations(id, org_id) ON DELETE RESTRICT
 );
 
 CREATE TABLE IF NOT EXISTS public.award_approval_stages (
@@ -579,6 +624,8 @@ CREATE TABLE IF NOT EXISTS public.award_approval_stages (
   comment TEXT,
   CONSTRAINT fk_award_stages_rec FOREIGN KEY (award_recommendation_id, org_id)
     REFERENCES public.award_recommendations(id, org_id) ON DELETE CASCADE,
+  CONSTRAINT fk_award_stages_rfx FOREIGN KEY (rfx_id, org_id)
+    REFERENCES public.rfx_events(id, org_id) ON DELETE CASCADE,
   CONSTRAINT uq_award_stage_order UNIQUE (org_id, award_recommendation_id, stage_id)
 );
 
@@ -607,6 +654,7 @@ CREATE TABLE IF NOT EXISTS public.audit_events (
 CREATE OR REPLACE FUNCTION public.prevent_audit_event_mutation()
 RETURNS TRIGGER
 LANGUAGE plpgsql
+SET search_path = public
 AS $$
 BEGIN
   RAISE EXCEPTION 'audit_events is an append-only immutable ledger; UPDATE and DELETE are prohibited.';

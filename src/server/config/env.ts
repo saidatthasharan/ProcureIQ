@@ -4,6 +4,8 @@ dotenv.config();
 
 export type NodeEnv = 'development' | 'production' | 'test';
 
+export type DatabaseProvider = 'postgres' | 'supabase' | 'nhost';
+
 export interface EnvValidationIssue {
   variable: string;
   severity: 'error' | 'warning';
@@ -14,11 +16,30 @@ export interface ServerEnvConfig {
   nodeEnv: NodeEnv;
   port: number;
   appUrl: string | null;
+  databaseProvider: DatabaseProvider;
   gemini: {
     configured: boolean;
     apiKey: string | null;
     defaultModel: string;
     embeddingModel: string;
+  };
+  postgres: {
+    configured: boolean;
+    provider: DatabaseProvider;
+    connectionStringConfigured: boolean;
+    connectionString: string | null;
+    appRole: string;
+  };
+  nhost: {
+    configured: boolean;
+    subdomain: string | null;
+    region: string | null;
+    postgresUrlConfigured: boolean;
+    authUrl: string | null;
+    storageUrl: string | null;
+    graphqlUrl: string | null;
+    adminSecretConfigured: boolean;
+    jwtSecretConfigured: boolean;
   };
   supabase: {
     configured: boolean;
@@ -35,6 +56,14 @@ export interface ServerEnvConfig {
   validationIssues: EnvValidationIssue[];
 }
 
+const DISALLOWED_SUPERUSER_APP_ROLES = new Set([
+  'postgres',
+  'supabase_admin',
+  'nhost_admin',
+  'rds_superuser',
+  'cloudsqlsuperuser',
+]);
+
 function isPlaceholderValue(val: string | undefined): boolean {
   if (!val) return true;
   const trimmed = val.trim();
@@ -47,6 +76,14 @@ function isPlaceholderValue(val: string | undefined): boolean {
     'YOUR_SUPABASE_SERVICE_ROLE_KEY',
     'YOUR_POSTGRES_CONNECTION_STRING',
     'YOUR_AWS_S3_BUCKET',
+    'YOUR_NHOST_SUBDOMAIN',
+    'YOUR_NHOST_REGION',
+    'YOUR_NHOST_POSTGRES_URL',
+    'YOUR_NHOST_AUTH_URL',
+    'YOUR_NHOST_STORAGE_URL',
+    'YOUR_NHOST_GRAPHQL_URL',
+    'YOUR_NHOST_ADMIN_SECRET',
+    'YOUR_NHOST_JWT_SECRET',
   ];
   return placeholders.includes(trimmed);
 }
@@ -91,6 +128,62 @@ function isValidHttpsOrLocalUrl(urlStr: string): boolean {
   }
 }
 
+function isValidPostgresConnectionString(connStr: string): boolean {
+  try {
+    const parsed = new URL(connStr);
+    return parsed.protocol === 'postgres:' || parsed.protocol === 'postgresql:';
+  } catch {
+    return false;
+  }
+}
+
+function parseDatabaseProvider(
+  rawProvider: string | undefined,
+  inferredDefault: DatabaseProvider,
+  issues: EnvValidationIssue[]
+): DatabaseProvider {
+  if (!rawProvider || rawProvider.trim() === '') {
+    return inferredDefault;
+  }
+  const normalized = rawProvider.trim().toLowerCase();
+  if (normalized === 'postgres' || normalized === 'supabase' || normalized === 'nhost') {
+    return normalized;
+  }
+  issues.push({
+    variable: 'DATABASE_PROVIDER',
+    severity: 'error',
+    message: `Invalid DATABASE_PROVIDER "${rawProvider}". Must be one of: postgres, supabase, nhost. Falling back to "${inferredDefault}".`,
+  });
+  return inferredDefault;
+}
+
+function parsePostgresAppRole(
+  rawRole: string | undefined,
+  issues: EnvValidationIssue[]
+): string {
+  if (!rawRole || rawRole.trim() === '') {
+    return 'procureiq_app';
+  }
+  const trimmed = rawRole.trim();
+  if (!/^[a-zA-Z_][a-zA-Z0-9_]{1,62}$/.test(trimmed)) {
+    issues.push({
+      variable: 'POSTGRES_APP_ROLE',
+      severity: 'error',
+      message: `Invalid POSTGRES_APP_ROLE identifier "${trimmed}". Falling back to "procureiq_app".`,
+    });
+    return 'procureiq_app';
+  }
+  if (DISALLOWED_SUPERUSER_APP_ROLES.has(trimmed.toLowerCase())) {
+    issues.push({
+      variable: 'POSTGRES_APP_ROLE',
+      severity: 'error',
+      message: `POSTGRES_APP_ROLE="${trimmed}" is a privileged superuser/admin role that bypasses RLS. Must be a dedicated non-superuser role without BYPASSRLS (e.g. "procureiq_app").`,
+    });
+    return 'procureiq_app';
+  }
+  return trimmed;
+}
+
 export function loadAndValidateEnv(rawEnv: NodeJS.ProcessEnv = process.env): ServerEnvConfig {
   const issues: EnvValidationIssue[] = [];
 
@@ -118,12 +211,14 @@ export function loadAndValidateEnv(rawEnv: NodeJS.ProcessEnv = process.env): Ser
     });
   }
 
-  // Ensure no VITE_ leaked secrets exist
+  // Ensure no VITE_ leaked secrets exist (including Nhost admin secrets, JWT secrets, database URLs, and service keys)
   const leakedViteVars = Object.keys(rawEnv).filter(
     (key) =>
       key.startsWith('VITE_') &&
       Boolean(rawEnv[key]) &&
-      /(GEMINI|SERVICE_ROLE|DATABASE_URL|SECRET|PRIVATE|PASSWORD)/i.test(key)
+      /(GEMINI|SERVICE_ROLE|DATABASE_URL|POSTGRES_URL|ADMIN_SECRET|JWT_SECRET|NHOST_ADMIN|HASURA_GRAPHQL_ADMIN|SECRET|PRIVATE|PASSWORD)/i.test(
+        key
+      )
   );
   if (leakedViteVars.length > 0) {
     issues.push({
@@ -133,13 +228,83 @@ export function loadAndValidateEnv(rawEnv: NodeJS.ProcessEnv = process.env): Ser
     });
   }
 
+  // Nhost Starter configuration (server-side only)
+  const rawNhostSubdomain = rawEnv.NHOST_SUBDOMAIN;
+  const rawNhostRegion = rawEnv.NHOST_REGION;
+  const rawNhostPostgresUrl = rawEnv.NHOST_POSTGRES_URL;
+  const rawNhostAuthUrl = rawEnv.NHOST_AUTH_URL;
+  const rawNhostStorageUrl = rawEnv.NHOST_STORAGE_URL;
+  const rawNhostGraphqlUrl = rawEnv.NHOST_GRAPHQL_URL;
+  const rawNhostAdminSecret = rawEnv.NHOST_ADMIN_SECRET;
+  const rawNhostJwtSecret = rawEnv.NHOST_JWT_SECRET;
+
+  const nhostSubdomain = !isPlaceholderValue(rawNhostSubdomain)
+    ? rawNhostSubdomain!.trim()
+    : null;
+  const nhostRegion = !isPlaceholderValue(rawNhostRegion)
+    ? rawNhostRegion!.trim()
+    : null;
+
+  const hasNhostPostgresUrl = !isPlaceholderValue(rawNhostPostgresUrl);
+  if (hasNhostPostgresUrl && !isValidPostgresConnectionString(rawNhostPostgresUrl!.trim())) {
+    issues.push({
+      variable: 'NHOST_POSTGRES_URL',
+      severity: 'error',
+      message: 'NHOST_POSTGRES_URL is set but is not a valid postgres:// or postgresql:// connection string.',
+    });
+  }
+  const validNhostPostgresUrl =
+    hasNhostPostgresUrl && isValidPostgresConnectionString(rawNhostPostgresUrl!.trim())
+      ? rawNhostPostgresUrl!.trim()
+      : null;
+
+  const checkOptionalNhostUrl = (rawVal: string | undefined, varName: string): string | null => {
+    if (isPlaceholderValue(rawVal)) return null;
+    const trimmed = rawVal!.trim();
+    if (!isValidHttpsOrLocalUrl(trimmed)) {
+      issues.push({
+        variable: varName,
+        severity: 'error',
+        message: `${varName} is set but is not a valid HTTP/HTTPS URL.`,
+      });
+      return null;
+    }
+    return trimmed;
+  };
+
+  const nhostAuthUrl =
+    checkOptionalNhostUrl(rawNhostAuthUrl, 'NHOST_AUTH_URL') ||
+    (nhostSubdomain && nhostRegion
+      ? `https://${nhostSubdomain}.auth.${nhostRegion}.nhost.run/v1`
+      : null);
+  const nhostStorageUrl =
+    checkOptionalNhostUrl(rawNhostStorageUrl, 'NHOST_STORAGE_URL') ||
+    (nhostSubdomain && nhostRegion
+      ? `https://${nhostSubdomain}.storage.${nhostRegion}.nhost.run/v1`
+      : null);
+  const nhostGraphqlUrl =
+    checkOptionalNhostUrl(rawNhostGraphqlUrl, 'NHOST_GRAPHQL_URL') ||
+    (nhostSubdomain && nhostRegion
+      ? `https://${nhostSubdomain}.hasura.${nhostRegion}.nhost.run/v1/graphql`
+      : null);
+
+  const hasNhostAdminSecret = !isPlaceholderValue(rawNhostAdminSecret);
+  const hasNhostJwtSecret = !isPlaceholderValue(rawNhostJwtSecret);
+  const nhostConfigured = Boolean(
+    validNhostPostgresUrl ||
+      (nhostSubdomain && nhostRegion) ||
+      nhostAuthUrl ||
+      nhostStorageUrl
+  );
+
   // Supabase PostgreSQL configuration
   const rawSupabaseUrl = rawEnv.SUPABASE_URL;
   const rawSupabaseAnonKey = rawEnv.SUPABASE_ANON_KEY;
   const rawSupabaseServiceKey = rawEnv.SUPABASE_SERVICE_ROLE_KEY;
   const rawDatabaseUrl = rawEnv.DATABASE_URL;
 
-  const hasValidSupabaseUrl = !isPlaceholderValue(rawSupabaseUrl) && isValidHttpsOrLocalUrl(rawSupabaseUrl!.trim());
+  const hasValidSupabaseUrl =
+    !isPlaceholderValue(rawSupabaseUrl) && isValidHttpsOrLocalUrl(rawSupabaseUrl!.trim());
   if (!isPlaceholderValue(rawSupabaseUrl) && !hasValidSupabaseUrl) {
     issues.push({
       variable: 'SUPABASE_URL',
@@ -151,13 +316,45 @@ export function loadAndValidateEnv(rawEnv: NodeJS.ProcessEnv = process.env): Ser
   const hasSupabaseAnonKey = !isPlaceholderValue(rawSupabaseAnonKey);
   const hasServiceRoleKey = !isPlaceholderValue(rawSupabaseServiceKey);
   const hasDatabaseUrl = !isPlaceholderValue(rawDatabaseUrl);
+  if (hasDatabaseUrl && !isValidPostgresConnectionString(rawDatabaseUrl!.trim())) {
+    issues.push({
+      variable: 'DATABASE_URL',
+      severity: 'error',
+      message: 'DATABASE_URL is set but is not a valid postgres:// or postgresql:// connection string.',
+    });
+  }
+  const validDatabaseUrl =
+    hasDatabaseUrl && isValidPostgresConnectionString(rawDatabaseUrl!.trim())
+      ? rawDatabaseUrl!.trim()
+      : null;
 
-  const supabaseConfigured = (hasValidSupabaseUrl && (hasSupabaseAnonKey || hasServiceRoleKey)) || hasDatabaseUrl;
-  if (!supabaseConfigured) {
+  const resolvedConnectionString = validDatabaseUrl || validNhostPostgresUrl;
+  const hasAnyPostgresConnectionString = Boolean(resolvedConnectionString);
+
+  const inferredProvider: DatabaseProvider = nhostConfigured
+    ? 'nhost'
+    : hasValidSupabaseUrl && (hasSupabaseAnonKey || hasServiceRoleKey)
+    ? 'supabase'
+    : 'postgres';
+
+  const databaseProvider = parseDatabaseProvider(
+    rawEnv.DATABASE_PROVIDER,
+    inferredProvider,
+    issues
+  );
+  const appRole = parsePostgresAppRole(rawEnv.POSTGRES_APP_ROLE, issues);
+
+  const supabaseConfigured =
+    (hasValidSupabaseUrl && (hasSupabaseAnonKey || hasServiceRoleKey)) ||
+    hasDatabaseUrl ||
+    hasAnyPostgresConnectionString;
+
+  if (!supabaseConfigured && !nhostConfigured) {
     issues.push({
       variable: 'SUPABASE_URL / SUPABASE_ANON_KEY / DATABASE_URL',
       severity: 'warning',
-      message: 'Persistent Supabase PostgreSQL database is not configured. Application is running without persistent database storage.',
+      message:
+        'Persistent PostgreSQL database (DATABASE_URL / NHOST_POSTGRES_URL / SUPABASE_URL) is not configured. Application is running without persistent database storage.',
     });
   }
 
@@ -170,18 +367,37 @@ export function loadAndValidateEnv(rawEnv: NodeJS.ProcessEnv = process.env): Ser
     nodeEnv,
     port,
     appUrl,
+    databaseProvider,
     gemini: {
       configured: geminiConfigured,
       apiKey: geminiConfigured ? rawGeminiKey!.trim() : null,
       defaultModel: rawEnv.GEMINI_MODEL?.trim() || 'gemini-3-flash-preview',
       embeddingModel: rawEnv.GEMINI_EMBEDDING_MODEL?.trim() || 'gemini-embedding-001',
     },
+    postgres: {
+      configured: hasAnyPostgresConnectionString || supabaseConfigured,
+      provider: databaseProvider,
+      connectionStringConfigured: hasAnyPostgresConnectionString,
+      connectionString: resolvedConnectionString,
+      appRole,
+    },
+    nhost: {
+      configured: nhostConfigured,
+      subdomain: nhostSubdomain,
+      region: nhostRegion,
+      postgresUrlConfigured: Boolean(validNhostPostgresUrl),
+      authUrl: nhostAuthUrl,
+      storageUrl: nhostStorageUrl,
+      graphqlUrl: nhostGraphqlUrl,
+      adminSecretConfigured: hasNhostAdminSecret,
+      jwtSecretConfigured: hasNhostJwtSecret,
+    },
     supabase: {
       configured: supabaseConfigured,
       url: hasValidSupabaseUrl ? rawSupabaseUrl!.trim() : null,
       anonKey: hasSupabaseAnonKey ? rawSupabaseAnonKey!.trim() : null,
       serviceRoleKeyConfigured: hasServiceRoleKey,
-      databaseUrlConfigured: hasDatabaseUrl,
+      databaseUrlConfigured: hasDatabaseUrl || Boolean(validNhostPostgresUrl),
     },
     awsS3: {
       configured: s3Configured,

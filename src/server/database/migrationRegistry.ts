@@ -17,6 +17,9 @@ export interface SqlMigrationFileDescriptor {
 
 export interface MigrationValidationReport {
   valid: boolean;
+  validationScope: 'static_sql_files_only';
+  liveDatabaseSchemaVerified: boolean;
+  liveDatabaseVerificationNotice: string;
   migrationDirectory: string;
   migrationsCount: number;
   totalTablesDefined: number;
@@ -26,7 +29,10 @@ export interface MigrationValidationReport {
   requiredDomainTablesPresent: boolean;
   missingDomainTables: string[];
   appendOnlyAuditTriggerPresent: boolean;
+  documentVersionImmutabilityTriggerPresent: boolean;
   privateStorageBucketConfigured: boolean;
+  storageObjectsPoliciesPresent: boolean;
+  securityDefinerFunctionsHardened: boolean;
   migrations: SqlMigrationFileDescriptor[];
   validationErrors: string[];
 }
@@ -74,16 +80,24 @@ function extractMatches(sql: string, regex: RegExp): string[] {
  * Programmatically inspects and validates the forward-only Phase F.2 SQL migrations
  * in `/supabase/migrations` to guarantee all 13 procurement domain groups,
  * foreign keys, unique constraints, indexes, and Row Level Security policies are intact.
+ *
+ * Explicitly reports `validationScope: 'static_sql_files_only'` and `liveDatabaseSchemaVerified: false`
+ * so static file analysis is never conflated with a verified live PostgreSQL schema.
  */
 export function validatePhaseF2Migrations(
   workspaceRoot: string = process.cwd()
 ): MigrationValidationReport {
   const migrationDir = path.resolve(workspaceRoot, 'supabase', 'migrations');
   const validationErrors: string[] = [];
+  const liveNotice =
+    'Static SQL migration file analysis only. Live PostgreSQL catalog introspection (information_schema / pg_policies) has not been executed because no live database connection is configured.';
 
   if (!fs.existsSync(migrationDir)) {
     return {
       valid: false,
+      validationScope: 'static_sql_files_only',
+      liveDatabaseSchemaVerified: false,
+      liveDatabaseVerificationNotice: liveNotice,
       migrationDirectory: 'supabase/migrations',
       migrationsCount: 0,
       totalTablesDefined: 0,
@@ -93,7 +107,10 @@ export function validatePhaseF2Migrations(
       requiredDomainTablesPresent: false,
       missingDomainTables: [...REQUIRED_PHASE_F2_TABLES],
       appendOnlyAuditTriggerPresent: false,
+      documentVersionImmutabilityTriggerPresent: false,
       privateStorageBucketConfigured: false,
+      storageObjectsPoliciesPresent: false,
+      securityDefinerFunctionsHardened: false,
       migrations: [],
       validationErrors: [`Migration directory not found at ${migrationDir}`],
     };
@@ -110,7 +127,10 @@ export function validatePhaseF2Migrations(
   const allPolicies = new Set<string>();
   const allIndexes = new Set<string>();
   let appendOnlyAuditTriggerPresent = false;
+  let documentVersionImmutabilityTriggerPresent = false;
   let privateStorageBucketConfigured = false;
+  let storageObjectsPoliciesPresent = false;
+  let securityDefinerFunctionsHardened = false;
 
   for (const fileName of fileNames) {
     const absPath = path.join(migrationDir, fileName);
@@ -127,7 +147,7 @@ export function validatePhaseF2Migrations(
     );
     const policiesCreated = extractMatches(
       sql,
-      /CREATE\s+POLICY\s+([a-z0-9_]+)\s+ON\s+public\.[a-z0-9_]+/gi
+      /CREATE\s+POLICY\s+([a-z0-9_]+)\s+ON\s+(?:public|storage)\.[a-z0-9_]+/gi
     );
     const indexesCreated = extractMatches(
       sql,
@@ -145,8 +165,23 @@ export function validatePhaseF2Migrations(
     if (/prevent_audit_event_mutation/i.test(sql)) {
       appendOnlyAuditTriggerPresent = true;
     }
+    if (/prevent_document_version_mutation/i.test(sql)) {
+      documentVersionImmutabilityTriggerPresent = true;
+    }
     if (/supplier-documents-vault/i.test(sql) && /PUBLIC\s*=\s*FALSE/i.test(sql)) {
       privateStorageBucketConfigured = true;
+    }
+    if (
+      /p_storage_supplier_docs_select/i.test(sql) &&
+      /p_storage_supplier_docs_insert/i.test(sql)
+    ) {
+      storageObjectsPoliciesPresent = true;
+    }
+    if (
+      /REVOKE\s+ALL\s+ON\s+FUNCTION\s+public\.current_user_org_ids/i.test(sql) &&
+      /REVOKE\s+ALL\s+ON\s+FUNCTION\s+public\.user_has_org_role/i.test(sql)
+    ) {
+      securityDefinerFunctionsHardened = true;
     }
 
     tablesCreated.forEach((t) => allTables.add(t));
@@ -192,14 +227,29 @@ export function validatePhaseF2Migrations(
     );
   }
 
+  if (!documentVersionImmutabilityTriggerPresent) {
+    validationErrors.push(
+      'Document version immutability trigger (prevent_document_version_mutation) is missing on supplier_document_versions.'
+    );
+  }
+
   if (!privateStorageBucketConfigured) {
     validationErrors.push(
       'Private supplier document vault bucket (supplier-documents-vault with public=false) is missing.'
     );
   }
 
+  if (!storageObjectsPoliciesPresent) {
+    validationErrors.push(
+      'Private storage.objects RLS policies (p_storage_supplier_docs_select / p_storage_supplier_docs_insert) are missing.'
+    );
+  }
+
   return {
     valid: validationErrors.length === 0,
+    validationScope: 'static_sql_files_only',
+    liveDatabaseSchemaVerified: false,
+    liveDatabaseVerificationNotice: liveNotice,
     migrationDirectory: 'supabase/migrations',
     migrationsCount: descriptors.length,
     totalTablesDefined: allTables.size,
@@ -209,7 +259,10 @@ export function validatePhaseF2Migrations(
     requiredDomainTablesPresent: missingDomainTables.length === 0,
     missingDomainTables,
     appendOnlyAuditTriggerPresent,
+    documentVersionImmutabilityTriggerPresent,
     privateStorageBucketConfigured,
+    storageObjectsPoliciesPresent,
+    securityDefinerFunctionsHardened,
     migrations: descriptors,
     validationErrors,
   };

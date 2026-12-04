@@ -1,4 +1,4 @@
-import { ServerEnvConfig, EnvValidationIssue } from '../config/env.ts';
+import { DatabaseProvider, ServerEnvConfig, EnvValidationIssue } from '../config/env.ts';
 import { DatabaseHealthReport } from '../database/supabaseAdapter.ts';
 import { ISystemRepository } from '../repositories/systemRepository.ts';
 
@@ -11,11 +11,17 @@ export interface SafeHealthResponse {
   uptimeSeconds: number;
   persistence: {
     configured: boolean;
+    provider?: DatabaseProvider;
     endpointReachable?: boolean;
     schemaVerified?: boolean;
+    verifiedTablesCount?: number;
     readWriteVerified?: boolean;
+    postgresRepositoryBound?: boolean;
     persistentStorageActive: boolean;
-    activeStorageEngine?: 'in_memory_ephemeral' | 'supabase_postgres_persistent';
+    activeStorageEngine?:
+      | 'in_memory_ephemeral'
+      | 'supabase_postgres_persistent'
+      | 'postgres_persistent';
     mode: string;
     status: string;
     message: string;
@@ -25,6 +31,7 @@ export interface SafeHealthResponse {
   integrations: {
     geminiApiConfigured: boolean;
     s3StorageConfigured: boolean;
+    nhostConfigured?: boolean;
   };
   configValidation: {
     valid: boolean;
@@ -63,9 +70,12 @@ export class HealthService {
       uptimeSeconds: Math.floor(process.uptime()),
       persistence: {
         configured: dbHealth.configured,
+        provider: dbHealth.provider ?? this.env.databaseProvider,
         endpointReachable: dbHealth.endpointReachable ?? false,
         schemaVerified: dbHealth.schemaVerified ?? false,
+        verifiedTablesCount: dbHealth.verifiedTablesCount,
         readWriteVerified: dbHealth.readWriteVerified ?? false,
+        postgresRepositoryBound: dbHealth.postgresRepositoryBound ?? false,
         persistentStorageActive: dbHealth.persistentStorageActive,
         activeStorageEngine: dbHealth.activeStorageEngine ?? 'in_memory_ephemeral',
         mode: dbHealth.mode,
@@ -77,6 +87,7 @@ export class HealthService {
       integrations: {
         geminiApiConfigured: this.env.gemini.configured,
         s3StorageConfigured: this.env.awsS3.configured,
+        nhostConfigured: this.env.nhost.configured,
       },
       configValidation: {
         valid: errors.length === 0,

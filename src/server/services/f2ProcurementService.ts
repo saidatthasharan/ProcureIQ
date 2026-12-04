@@ -25,6 +25,7 @@ import {
   getEffectiveCellPriceInr,
   INITIAL_APPROVAL_STAGES,
   reconcileApprovalsWithFingerprint,
+  sha256Hex,
   validateScenarioForAwardLock,
 } from '../../services/procurementEngine.ts';
 import { IDatabaseAdapter } from '../database/supabaseAdapter.ts';
@@ -46,6 +47,29 @@ const MUTATING_ROLES: ProcurementRole[] = [
   'procurement_head',
   'finance_controller',
 ];
+
+export const MAX_DOCUMENT_VAULT_BYTES = 26_214_400; // 25 MB matching storage.buckets.file_size_limit
+
+export const ALLOWED_VAULT_EXTENSIONS = new Set([
+  'pdf',
+  'xlsx',
+  'docx',
+  'csv',
+  'eml',
+  'png',
+  'jpg',
+  'jpeg',
+]);
+
+export const ALLOWED_VAULT_MIME_TYPES = new Set([
+  'application/pdf',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'text/csv',
+  'message/rfc822',
+  'image/png',
+  'image/jpeg',
+]);
 
 function assertCallerCanMutate(
   ctx: RequestIsolationContext,
@@ -100,8 +124,8 @@ export class PhaseF2ProcurementService {
 
   // 1. Organisation and User Context Workflow
   public async getOrganisationAndUserContext(ctx: RequestIsolationContext) {
-    const org = this.repos.organisations.ensureOrganisation(ctx);
-    const memberships = this.repos.organisations.listMemberships(ctx);
+    const org = await this.repos.organisations.ensureOrganisation(ctx);
+    const memberships = await this.repos.organisations.listMemberships(ctx);
     const persistence = await this.getPersistenceEnvelope(ctx);
 
     return {
@@ -164,7 +188,7 @@ export class PhaseF2ProcurementService {
       );
     }
 
-    this.repos.organisations.ensureOrganisation(ctx);
+    await this.repos.organisations.ensureOrganisation(ctx);
 
     const rfxId = `RFX-${code.toUpperCase().replace(/[^A-Z0-9_-]/g, '-')}`;
     const now = new Date().toISOString();
@@ -264,7 +288,7 @@ export class PhaseF2ProcurementService {
       updatedAt: now,
     };
 
-    const created = this.repos.rfxEvents.createRfxEvent(ctx, rfx);
+    const created = await this.repos.rfxEvents.createRfxEvent(ctx, rfx);
     const persistence = await this.getPersistenceEnvelope(ctx);
 
     const audit = createAuditLogEntry({
@@ -280,7 +304,7 @@ export class PhaseF2ProcurementService {
         ? 'persistent_server'
         : 'temporary_in_memory',
     });
-    this.repos.auditLedger.appendEvent(ctx, {
+    await this.repos.auditLedger.appendEvent(ctx, {
       ...audit,
       orgId: ctx.orgId,
       environmentScope: ctx.environmentScope,
@@ -291,7 +315,7 @@ export class PhaseF2ProcurementService {
   }
 
   public async listRfxEvents(ctx: RequestIsolationContext) {
-    const events = this.repos.rfxEvents.listRfxEvents(ctx);
+    const events = await this.repos.rfxEvents.listRfxEvents(ctx);
     const persistence = await this.getPersistenceEnvelope(ctx);
     return { count: events.length, rfxEvents: events, persistence };
   }
@@ -300,7 +324,7 @@ export class PhaseF2ProcurementService {
     ctx: RequestIsolationContext,
     rfxId: string
   ): Promise<RfxEventEntity> {
-    const found = this.repos.rfxEvents.getRfxEvent(ctx, rfxId);
+    const found = await this.repos.rfxEvents.getRfxEvent(ctx, rfxId);
     if (!found) {
       throw new ApiError(
         404,
@@ -366,7 +390,7 @@ export class PhaseF2ProcurementService {
     rfx.lineItems.push(newItem);
     rfx.quoteCells.push(...newCells);
 
-    const updated = this.repos.rfxEvents.updateRfxEvent(ctx, rfx);
+    const updated = await this.repos.rfxEvents.updateRfxEvent(ctx, rfx);
     await this.reconcileAwardIfStale(
       ctx,
       updated,
@@ -387,7 +411,7 @@ export class PhaseF2ProcurementService {
         ? 'persistent_server'
         : 'temporary_in_memory',
     });
-    this.repos.auditLedger.appendEvent(ctx, {
+    await this.repos.auditLedger.appendEvent(ctx, {
       ...audit,
       orgId: ctx.orgId,
       environmentScope: ctx.environmentScope,
@@ -514,7 +538,7 @@ export class PhaseF2ProcurementService {
       rfx.activeScenarioConfig.includedVendorIds.push(newVendor.id);
     }
 
-    const updated = this.repos.rfxEvents.updateRfxEvent(ctx, rfx);
+    const updated = await this.repos.rfxEvents.updateRfxEvent(ctx, rfx);
     const qualification = calculateVendorQualification(
       newVendor.id,
       updated.questions,
@@ -535,7 +559,7 @@ export class PhaseF2ProcurementService {
         ? 'persistent_server'
         : 'temporary_in_memory',
     });
-    this.repos.auditLedger.appendEvent(ctx, {
+    await this.repos.auditLedger.appendEvent(ctx, {
       ...audit,
       orgId: ctx.orgId,
       environmentScope: ctx.environmentScope,
@@ -604,11 +628,28 @@ export class PhaseF2ProcurementService {
     }
 
     const fileName = String(input.fileName || '').trim();
-    if (!fileName) {
+    if (
+      !fileName ||
+      fileName.includes('..') ||
+      fileName.includes('/') ||
+      fileName.includes('\\') ||
+      fileName.startsWith('.')
+    ) {
       throw new ApiError(
         400,
         'INVALID_DOCUMENT_FILENAME',
-        'A valid fileName is required for document upload.'
+        'A valid fileName without path separators or traversal sequences is required for document upload.'
+      );
+    }
+
+    const rawExt = fileName.includes('.')
+      ? fileName.split('.').pop()!.toLowerCase().trim()
+      : '';
+    if (!rawExt || !ALLOWED_VAULT_EXTENSIONS.has(rawExt)) {
+      throw new ApiError(
+        415,
+        'UNSUPPORTED_DOCUMENT_MEDIA_TYPE',
+        `Unsupported document extension ".${rawExt}". Allowed supplier document formats: .pdf, .xlsx, .docx, .csv, .eml, .png, .jpg, .jpeg.`
       );
     }
 
@@ -652,14 +693,58 @@ export class PhaseF2ProcurementService {
       );
     }
 
-    const existingDocs = this.repos.documentVault
-      .listDocumentsForRfx(ctx, rfxId)
-      .filter((d) => d.supplierId === supplier.id);
+    if (fileBytes.byteLength > MAX_DOCUMENT_VAULT_BYTES) {
+      throw new ApiError(
+        413,
+        'DOCUMENT_FILE_TOO_LARGE',
+        `Uploaded document size (${fileBytes.byteLength} bytes) exceeds private vault limit of ${MAX_DOCUMENT_VAULT_BYTES} bytes (25 MB).`
+      );
+    }
+
+    const existingDocs = (
+      await this.repos.documentVault.listDocumentsForRfx(ctx, rfxId)
+    ).filter((d) => d.supplierId === supplier.id);
     const parentDoc = existingDocs[0];
     const docId = parentDoc?.id || `DOC-${rfxId}-${supplier.id}`;
     const existingVersions = parentDoc
-      ? this.repos.documentVault.listVersionsForDocument(ctx, docId)
+      ? await this.repos.documentVault.listVersionsForDocument(ctx, docId)
       : [];
+
+    // Content-hash duplicate upload idempotency check:
+    // If an identical document payload (matching SHA-256 over raw file bytes) has already been
+    // ingested for this (orgId, rfxId, supplierId), return the existing immutable version,
+    // extraction job, and quotation idempotently without creating a duplicate version.
+    const incomingContentHash = sha256Hex(Buffer.from(fileBytes).toString('hex'));
+    const existingDuplicateVersion = existingVersions.find(
+      (v) => v.sha256ContentHash === incomingContentHash
+    );
+    if (parentDoc && existingDuplicateVersion) {
+      const existingJobs = await this.repos.extractions.listExtractionJobsForRfx(
+        ctx,
+        rfxId
+      );
+      const matchingJob =
+        existingJobs.find(
+          (j) => j.documentVersionId === existingDuplicateVersion.id
+        ) || existingJobs[existingJobs.length - 1]!;
+      const existingQuotations =
+        await this.repos.extractions.listExtractedQuotationsForRfx(ctx, rfxId);
+      const matchingQuotation =
+        existingQuotations.find(
+          (q) => q.documentVersionId === existingDuplicateVersion.id
+        ) || existingQuotations[existingQuotations.length - 1]!;
+      const persistence = await this.getPersistenceEnvelope(ctx);
+
+      return {
+        document: parentDoc,
+        documentVersion: existingDuplicateVersion,
+        extractionJob: matchingJob,
+        quotation: matchingQuotation,
+        idempotentDuplicate: true,
+        persistence,
+      };
+    }
+
     const nextVersionNumber = existingVersions.length + 1;
 
     // Parse & ingest the real uploaded bytes using the multi-format document pipeline
@@ -673,6 +758,18 @@ export class PhaseF2ProcurementService {
       governanceSettings: rfx.governanceSettings,
       revisionNumber: nextVersionNumber,
     });
+
+    const canonicalMimeType = parsed.detectedMimeType
+      .split(';')[0]!
+      .trim()
+      .toLowerCase();
+    if (!ALLOWED_VAULT_MIME_TYPES.has(canonicalMimeType)) {
+      throw new ApiError(
+        415,
+        'UNSUPPORTED_DOCUMENT_MEDIA_TYPE',
+        `Detected MIME type "${parsed.detectedMimeType}" is not permitted in the private supplier document vault.`
+      );
+    }
 
     const now = new Date().toISOString();
     const docEntity: SupplierDocumentEntity = {
@@ -707,7 +804,7 @@ export class PhaseF2ProcurementService {
       uploadedAt: now,
     };
 
-    this.repos.documentVault.saveDocumentAndVersion(
+    await this.repos.documentVault.saveDocumentAndVersion(
       ctx,
       docEntity,
       versionEntity,
@@ -797,7 +894,7 @@ export class PhaseF2ProcurementService {
       startedAt: now,
       completedAt: new Date().toISOString(),
     };
-    this.repos.extractions.saveExtractionJob(ctx, jobEntity);
+    await this.repos.extractions.saveExtractionJob(ctx, jobEntity);
 
     const quotationId = `QUOT-${rfxId}-${supplier.id}-V${nextVersionNumber}`;
     const quotationEntity: ExtractedQuotationEntity = {
@@ -814,8 +911,8 @@ export class PhaseF2ProcurementService {
       lineItemCells: extractedCells,
       extractedAt: now,
     };
-    this.repos.extractions.saveExtractedQuotation(ctx, quotationEntity);
-    this.repos.extractions.saveChunksForRfx(
+    await this.repos.extractions.saveExtractedQuotation(ctx, quotationEntity);
+    await this.repos.extractions.saveChunksForRfx(
       ctx,
       rfxId,
       parsed.structureAwareChunks
@@ -854,7 +951,7 @@ export class PhaseF2ProcurementService {
         : s
     );
 
-    const updatedRfx = this.repos.rfxEvents.updateRfxEvent(ctx, rfx);
+    const updatedRfx = await this.repos.rfxEvents.updateRfxEvent(ctx, rfx);
     await this.reconcileAwardIfStale(
       ctx,
       updatedRfx,
@@ -876,7 +973,7 @@ export class PhaseF2ProcurementService {
         ? 'persistent_server'
         : 'temporary_in_memory',
     });
-    this.repos.auditLedger.appendEvent(ctx, {
+    await this.repos.auditLedger.appendEvent(ctx, {
       ...audit,
       orgId: ctx.orgId,
       environmentScope: ctx.environmentScope,
@@ -888,22 +985,95 @@ export class PhaseF2ProcurementService {
       documentVersion: versionEntity,
       extractionJob: jobEntity,
       quotation: quotationEntity,
+      idempotentDuplicate: false,
       persistence,
     };
   }
 
   public async listDocumentsForRfx(ctx: RequestIsolationContext, rfxId: string) {
     await this.getRfxEventOrThrow(ctx, rfxId);
-    const documents = this.repos.documentVault.listDocumentsForRfx(ctx, rfxId);
-    const documentsWithVersions = documents.map((doc) => ({
-      ...doc,
-      versions: this.repos.documentVault.listVersionsForDocument(ctx, doc.id),
-    }));
+    const documents = await this.repos.documentVault.listDocumentsForRfx(
+      ctx,
+      rfxId
+    );
+    const documentsWithVersions = await Promise.all(
+      documents.map(async (doc) => ({
+        ...doc,
+        versions: await this.repos.documentVault.listVersionsForDocument(
+          ctx,
+          doc.id
+        ),
+      }))
+    );
     const persistence = await this.getPersistenceEnvelope(ctx);
     return {
       rfxId,
       count: documentsWithVersions.length,
       documents: documentsWithVersions,
+      persistence,
+    };
+  }
+
+  public async getDocumentVersionContent(
+    ctx: RequestIsolationContext,
+    rfxId: string,
+    documentId: string,
+    versionId: string
+  ) {
+    await this.getRfxEventOrThrow(ctx, rfxId);
+    const documents = await this.repos.documentVault.listDocumentsForRfx(
+      ctx,
+      rfxId
+    );
+    const doc = documents.find((d) => d.id === documentId);
+    if (!doc) {
+      throw new ApiError(
+        404,
+        'DOCUMENT_NOT_FOUND',
+        `Supplier document "${documentId}" was not found in RFx "${rfxId}".`
+      );
+    }
+
+    const versions = await this.repos.documentVault.listVersionsForDocument(
+      ctx,
+      doc.id
+    );
+    const version = versions.find((v) => v.id === versionId);
+    if (!version) {
+      throw new ApiError(
+        404,
+        'DOCUMENT_VERSION_NOT_FOUND',
+        `Document version "${versionId}" was not found on document "${documentId}".`
+      );
+    }
+
+    const rawBytes = await this.repos.documentVault.getPrivateVersionBytes(
+      ctx,
+      versionId
+    );
+    if (!rawBytes) {
+      throw new ApiError(
+        404,
+        'DOCUMENT_BYTES_NOT_FOUND',
+        `Private vault object "${version.storageObjectKey}" is unavailable.`
+      );
+    }
+
+    const persistence = await this.getPersistenceEnvelope(ctx);
+    return {
+      rfxId,
+      documentId: doc.id,
+      versionId: version.id,
+      versionNumber: version.versionNumber,
+      fileName: version.fileName,
+      mimeType: version.mimeType,
+      byteLength: version.byteLength,
+      sha256ContentHash: version.sha256ContentHash,
+      storageBucket: version.storageBucket,
+      storageObjectKey: version.storageObjectKey,
+      publicUrl: null,
+      accessControl: 'private_authenticated_stream',
+      base64Content: Buffer.from(rawBytes).toString('base64'),
       persistence,
     };
   }
@@ -915,7 +1085,7 @@ export class PhaseF2ProcurementService {
     jobId: string
   ) {
     await this.getRfxEventOrThrow(ctx, rfxId);
-    const job = this.repos.extractions.getExtractionJob(ctx, rfxId, jobId);
+    const job = await this.repos.extractions.getExtractionJob(ctx, rfxId, jobId);
     if (!job) {
       throw new ApiError(
         404,
@@ -932,7 +1102,10 @@ export class PhaseF2ProcurementService {
     rfxId: string
   ) {
     await this.getRfxEventOrThrow(ctx, rfxId);
-    const jobs = this.repos.extractions.listExtractionJobsForRfx(ctx, rfxId);
+    const jobs = await this.repos.extractions.listExtractionJobsForRfx(
+      ctx,
+      rfxId
+    );
     const persistence = await this.getPersistenceEnvelope(ctx);
     return { rfxId, count: jobs.length, extractionJobs: jobs, persistence };
   }
@@ -943,10 +1116,8 @@ export class PhaseF2ProcurementService {
     rfxId: string
   ) {
     const rfx = await this.getRfxEventOrThrow(ctx, rfxId);
-    const quotations = this.repos.extractions.listExtractedQuotationsForRfx(
-      ctx,
-      rfxId
-    );
+    const quotations =
+      await this.repos.extractions.listExtractedQuotationsForRfx(ctx, rfxId);
     const persistence = await this.getPersistenceEnvelope(ctx);
     return {
       rfxId,
@@ -1148,7 +1319,7 @@ export class PhaseF2ProcurementService {
     });
 
     rfx.activeScenarioConfig = config;
-    const updatedRfx = this.repos.rfxEvents.updateRfxEvent(ctx, rfx);
+    const updatedRfx = await this.repos.rfxEvents.updateRfxEvent(ctx, rfx);
     await this.reconcileAwardIfStale(
       ctx,
       updatedRfx,
@@ -1169,7 +1340,7 @@ export class PhaseF2ProcurementService {
     };
 
     if (input.saveSimulation !== false) {
-      this.repos.scenariosAndAwards.saveScenarioSimulation(
+      await this.repos.scenariosAndAwards.saveScenarioSimulation(
         ctx,
         simulationEntity
       );
@@ -1190,10 +1361,11 @@ export class PhaseF2ProcurementService {
   ) {
     const rfx = await this.getRfxEventOrThrow(ctx, rfxId);
     const persistence = await this.getPersistenceEnvelope(ctx);
-    const existing = this.repos.scenariosAndAwards.getAwardRecommendationForRfx(
-      ctx,
-      rfxId
-    );
+    const existing =
+      await this.repos.scenariosAndAwards.getAwardRecommendationForRfx(
+        ctx,
+        rfxId
+      );
 
     const liveResult = evaluateScenario(
       rfx.activeScenarioConfig,
@@ -1273,7 +1445,7 @@ export class PhaseF2ProcurementService {
     });
 
     const now = new Date().toISOString();
-    let rec = this.repos.scenariosAndAwards.getAwardRecommendationForRfx(
+    let rec = await this.repos.scenariosAndAwards.getAwardRecommendationForRfx(
       ctx,
       rfxId
     );
@@ -1310,7 +1482,7 @@ export class PhaseF2ProcurementService {
         createdAt: rec?.createdAt || now,
         updatedAt: now,
       };
-      this.repos.scenariosAndAwards.saveAwardRecommendation(ctx, rec);
+      await this.repos.scenariosAndAwards.saveAwardRecommendation(ctx, rec);
 
       if (input.action === 'promote_active_scenario') {
         const audit = createAuditLogEntry({
@@ -1326,7 +1498,7 @@ export class PhaseF2ProcurementService {
             ? 'persistent_server'
             : 'temporary_in_memory',
         });
-        this.repos.auditLedger.appendEvent(ctx, {
+        await this.repos.auditLedger.appendEvent(ctx, {
           ...audit,
           orgId: ctx.orgId,
           environmentScope: ctx.environmentScope,
@@ -1377,7 +1549,7 @@ export class PhaseF2ProcurementService {
         : 'in_review',
       updatedAt: now,
     };
-    this.repos.scenariosAndAwards.saveAwardRecommendation(ctx, rec);
+    await this.repos.scenariosAndAwards.saveAwardRecommendation(ctx, rec);
 
     const audit = createAuditLogEntry({
       actorIdentity: ctx.actorIdentity,
@@ -1392,7 +1564,7 @@ export class PhaseF2ProcurementService {
         ? 'persistent_server'
         : 'temporary_in_memory',
     });
-    this.repos.auditLedger.appendEvent(ctx, {
+    await this.repos.auditLedger.appendEvent(ctx, {
       ...audit,
       orgId: ctx.orgId,
       environmentScope: ctx.environmentScope,
@@ -1408,7 +1580,7 @@ export class PhaseF2ProcurementService {
     rfxId: string
   ) {
     await this.getRfxEventOrThrow(ctx, rfxId);
-    const events = this.repos.auditLedger.listEventsForRfx(ctx, rfxId);
+    const events = await this.repos.auditLedger.listEventsForRfx(ctx, rfxId);
     const persistence = await this.getPersistenceEnvelope(ctx);
     return {
       rfxId,
@@ -1424,10 +1596,11 @@ export class PhaseF2ProcurementService {
     rfx: RfxEventEntity,
     reason: string
   ): Promise<void> {
-    const existing = this.repos.scenariosAndAwards.getAwardRecommendationForRfx(
-      ctx,
-      rfx.id
-    );
+    const existing =
+      await this.repos.scenariosAndAwards.getAwardRecommendationForRfx(
+        ctx,
+        rfx.id
+      );
     if (!existing) return;
 
     const liveResult = evaluateScenario(
@@ -1458,7 +1631,7 @@ export class PhaseF2ProcurementService {
       reason
     );
     if (reconciled.invalidatedStageIds.length > 0) {
-      this.repos.scenariosAndAwards.saveAwardRecommendation(ctx, {
+      await this.repos.scenariosAndAwards.saveAwardRecommendation(ctx, {
         ...existing,
         status: 'stale',
         approvalStages: reconciled.stages,

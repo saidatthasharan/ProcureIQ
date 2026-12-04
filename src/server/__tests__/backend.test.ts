@@ -1,5 +1,6 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import { AddressInfo } from 'node:net';
 import { loadAndValidateEnv } from '../config/env.ts';
@@ -44,7 +45,19 @@ import {
   buildSyntheticChunksForScenario,
 } from '../../services/sandboxEngine.ts';
 import { createStorageBoundaryRegistry } from '../repositories/storageRepositories.ts';
+import {
+  signAsymmetricJwtToken,
+  signHs256JwtToken,
+  verifySupabaseJwtToken,
+} from '../middleware/isolationGuard.ts';
 import { RequestIsolationContext } from '../../types/sandbox.ts';
+import { REQUIRED_PHASE_F2_TABLES } from '../database/migrationRegistry.ts';
+import { executeTenantScopedTransaction } from '../database/postgresClient.ts';
+import {
+  InMemoryPrivateBinaryObjectStore,
+  PostgresPhaseF2RepositoryRegistry,
+} from '../repositories/postgresPhaseF2Repositories.ts';
+import { StatefulMockPostgresPool } from './mockPostgresPool.ts';
 
 describe('Phase F.1 — Environment Configuration & Validation', () => {
   it('treats placeholder or empty values as unconfigured and emits clear warnings', () => {
@@ -2115,6 +2128,1218 @@ describe('Phase F.1 Reconciliation & Phase F.2 — Relational Schema Migrations,
     }
   });
 });
+
+describe('Phase F.3 Readiness Audit — Ephemeral Restart Loss, Production JWT Enforcement, Storage Access Restrictions & Upload Idempotency (In-Memory / Mock Adapter Suite)', () => {
+  it('1. Proves runtime process restart persistence boundary: re-instantiating createApiApp() without a live PostgreSQL database loses ephemeral in-memory RFx records and reports liveDatabaseSchemaVerified=false', async () => {
+    const env = loadAndValidateEnv({ NODE_ENV: 'test' });
+    const instance1 = createApiApp({ env });
+    const srv1 = http.createServer(instance1.app);
+    await new Promise<void>((resolve) => srv1.listen(0, '127.0.0.1', () => resolve()));
+    const port1 = (srv1.address() as AddressInfo).port;
+
+    const headers = {
+      'Content-Type': 'application/json',
+      'x-procureiq-org-id': 'ORG-RESTART-AUDIT',
+      'x-procureiq-env': 'operational',
+      'x-procureiq-role': 'category_buyer',
+    };
+
+    try {
+      // Create an RFx in runtime instance #1
+      const createRes = await fetch(`http://127.0.0.1:${port1}/api/rfx`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          code: 'RST-2026-01',
+          title: 'Ephemeral Process Restart Audit RFx',
+        }),
+      });
+      assert.equal(createRes.status, 201);
+
+      const list1Res = await fetch(`http://127.0.0.1:${port1}/api/rfx`, { headers });
+      const list1Body = (await list1Res.json()) as {
+        count: number;
+        persistence: { storageMode: string; persistentDatabaseConnected: boolean };
+      };
+      assert.equal(list1Body.count, 1);
+      assert.equal(list1Body.persistence.storageMode, 'ephemeral_in_memory_simulation');
+      assert.equal(list1Body.persistence.persistentDatabaseConnected, false);
+    } finally {
+      await new Promise<void>((resolve) => srv1.close(() => resolve()));
+    }
+
+    // Simulate process restart by instantiating a fresh createApiApp({ env })
+    const instance2 = createApiApp({ env });
+    const srv2 = http.createServer(instance2.app);
+    await new Promise<void>((resolve) => srv2.listen(0, '127.0.0.1', () => resolve()));
+    const port2 = (srv2.address() as AddressInfo).port;
+
+    try {
+      const list2Res = await fetch(`http://127.0.0.1:${port2}/api/rfx`, { headers });
+      assert.equal(list2Res.status, 200);
+      const list2Body = (await list2Res.json()) as {
+        count: number;
+        persistence: { storageMode: string; persistentDatabaseConnected: boolean };
+      };
+      // Confirms that without live Supabase PostgreSQL credentials, operational state is in-memory and lost on restart
+      assert.equal(list2Body.count, 0);
+      assert.equal(list2Body.persistence.persistentDatabaseConnected, false);
+
+      // Also verify /api/schema/migrations explicitly reports static SQL analysis only and liveDatabaseSchemaVerified=false
+      const migRes = await fetch(`http://127.0.0.1:${port2}/api/schema/migrations`);
+      assert.equal(migRes.status, 200);
+      const migBody = (await migRes.json()) as {
+        valid: boolean;
+        validationScope: string;
+        liveDatabaseSchemaVerified: boolean;
+        documentVersionImmutabilityTriggerPresent: boolean;
+        storageObjectsPoliciesPresent: boolean;
+        securityDefinerFunctionsHardened: boolean;
+      };
+      assert.equal(migBody.valid, true);
+      assert.equal(migBody.validationScope, 'static_sql_files_only');
+      assert.equal(migBody.liveDatabaseSchemaVerified, false);
+      assert.equal(migBody.documentVersionImmutabilityTriggerPresent, true);
+      assert.equal(migBody.storageObjectsPoliciesPresent, true);
+      assert.equal(migBody.securityDefinerFunctionsHardened, true);
+    } finally {
+      await new Promise<void>((resolve) => srv2.close(() => resolve()));
+    }
+  });
+
+  it('2. Rejects unauthenticated requests and simulated identity headers when NODE_ENV=production', async () => {
+    const prodEnv = loadAndValidateEnv({ NODE_ENV: 'production' });
+    const { app } = createApiApp({ env: prodEnv });
+    const srv = http.createServer(app);
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const port = (srv.address() as AddressInfo).port;
+
+    try {
+      // 2a: Public health endpoint remains accessible in production without Bearer JWT
+      const healthRes = await fetch(`http://127.0.0.1:${port}/api/health`);
+      assert.equal(healthRes.status, 200);
+
+      // 2b: Unauthenticated operational API call in production without Bearer JWT -> 401 AUTHENTICATION_REQUIRED
+      const unauthRes = await fetch(`http://127.0.0.1:${port}/api/rfx`);
+      assert.equal(unauthRes.status, 401);
+      const unauthBody = (await unauthRes.json()) as { error: { code: string } };
+      assert.equal(unauthBody.error.code, 'AUTHENTICATION_REQUIRED');
+
+      // 2c: Request attempting to pass simulated headers in production without Bearer JWT -> 401 SIMULATION_HEADERS_FORBIDDEN_IN_PRODUCTION
+      const simHeaderRes = await fetch(`http://127.0.0.1:${port}/api/rfx`, {
+        headers: {
+          'x-procureiq-org-id': 'ORG-SPOOF-PROD',
+          'x-procureiq-role': 'procurement_head',
+          'x-procureiq-actor': 'Spoofed Executive',
+        },
+      });
+      assert.equal(simHeaderRes.status, 401);
+      const simHeaderBody = (await simHeaderRes.json()) as { error: { code: string } };
+      assert.equal(simHeaderBody.error.code, 'SIMULATION_HEADERS_FORBIDDEN_IN_PRODUCTION');
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
+
+  it('3. Verifies HS256 Supabase Auth JWTs, rejects expired or tampered tokens, and blocks cross-tenant header spoofing against verified JWT claims', async () => {
+    const jwtSecret = 'f3-audit-test-jwt-secret-key-2026-hs256';
+    const previousSecret = process.env.SUPABASE_JWT_SECRET;
+    process.env.SUPABASE_JWT_SECRET = jwtSecret;
+
+    const prodEnv = loadAndValidateEnv({ NODE_ENV: 'production' });
+    const { app } = createApiApp({ env: prodEnv });
+    const srv = http.createServer(app);
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const port = (srv.address() as AddressInfo).port;
+
+    try {
+      const nowSec = Math.floor(Date.now() / 1000);
+
+      // 3a: Malformed Bearer token -> 401 INVALID_JWT_TOKEN
+      const malformedRes = await fetch(`http://127.0.0.1:${port}/api/context`, {
+        headers: { Authorization: 'Bearer not-a-valid-jwt' },
+      });
+      assert.equal(malformedRes.status, 401);
+      const malformedBody = (await malformedRes.json()) as { error: { code: string } };
+      assert.equal(malformedBody.error.code, 'INVALID_JWT_TOKEN');
+
+      // 3b: JWT signed with wrong secret -> 401 INVALID_JWT_SIGNATURE
+      const wrongSigToken = signHs256JwtToken(
+        {
+          sub: 'USR-001',
+          email: 'buyer@alpha.in',
+          org_id: 'ORG-JWT-ALPHA',
+          procurement_role: 'category_buyer',
+          exp: nowSec + 3600,
+        },
+        'wrong-attacker-secret'
+      );
+      const wrongSigRes = await fetch(`http://127.0.0.1:${port}/api/context`, {
+        headers: { Authorization: `Bearer ${wrongSigToken}` },
+      });
+      assert.equal(wrongSigRes.status, 401);
+      const wrongSigBody = (await wrongSigRes.json()) as { error: { code: string } };
+      assert.equal(wrongSigBody.error.code, 'INVALID_JWT_SIGNATURE');
+
+      // 3c: Expired JWT -> 401 EXPIRED_JWT_TOKEN
+      const expiredToken = signHs256JwtToken(
+        {
+          sub: 'USR-001',
+          email: 'buyer@alpha.in',
+          org_id: 'ORG-JWT-ALPHA',
+          procurement_role: 'category_buyer',
+          exp: nowSec - 120,
+        },
+        jwtSecret
+      );
+      const expiredRes = await fetch(`http://127.0.0.1:${port}/api/context`, {
+        headers: { Authorization: `Bearer ${expiredToken}` },
+      });
+      assert.equal(expiredRes.status, 401);
+      const expiredBody = (await expiredRes.json()) as { error: { code: string } };
+      assert.equal(expiredBody.error.code, 'EXPIRED_JWT_TOKEN');
+
+      // 3d: Valid JWT resolves trusted_server_session context in production
+      const validToken = signHs256JwtToken(
+        {
+          sub: 'USR-ALPHA-BUYER',
+          email: 'vikram@alpha-enterprise.in',
+          app_metadata: {
+            org_id: 'ORG-JWT-ALPHA',
+            procurement_role: 'category_buyer',
+          },
+          exp: nowSec + 3600,
+        },
+        jwtSecret
+      );
+      const validRes = await fetch(`http://127.0.0.1:${port}/api/context`, {
+        headers: { Authorization: `Bearer ${validToken}` },
+      });
+      assert.equal(validRes.status, 200);
+      assert.equal(
+        validRes.headers.get('x-procureiq-identity-mode'),
+        'trusted_server_session'
+      );
+      const validBody = (await validRes.json()) as {
+        organisation: { id: string };
+        currentUser: { role: string; identityResolutionMode: string };
+      };
+      assert.equal(validBody.organisation.id, 'ORG-JWT-ALPHA');
+      assert.equal(validBody.currentUser.role, 'category_buyer');
+      assert.equal(validBody.currentUser.identityResolutionMode, 'trusted_server_session');
+
+      // 3e: Passing a conflicting x-procureiq-org-id header with a valid JWT -> 403 CROSS_ORGANISATION_ACCESS_DENIED
+      const spoofOrgRes = await fetch(`http://127.0.0.1:${port}/api/context`, {
+        headers: {
+          Authorization: `Bearer ${validToken}`,
+          'x-procureiq-org-id': 'ORG-VICTIM-TENANT',
+        },
+      });
+      assert.equal(spoofOrgRes.status, 403);
+      const spoofOrgBody = (await spoofOrgRes.json()) as { error: { code: string } };
+      assert.equal(spoofOrgBody.error.code, 'CROSS_ORGANISATION_ACCESS_DENIED');
+    } finally {
+      if (previousSecret === undefined) {
+        delete process.env.SUPABASE_JWT_SECRET;
+      } else {
+        process.env.SUPABASE_JWT_SECRET = previousSecret;
+      }
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
+
+  it('4. Enforces duplicate document upload idempotency by SHA-256 content hash and blocks cross-tenant access to private document version bytes', async () => {
+    const env = loadAndValidateEnv({ NODE_ENV: 'test' });
+    const { app } = createApiApp({ env });
+    const srv = http.createServer(app);
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const port = (srv.address() as AddressInfo).port;
+
+    const ownerHeaders = {
+      'Content-Type': 'application/json',
+      'x-procureiq-org-id': 'ORG-VAULT-OWNER',
+      'x-procureiq-env': 'operational',
+      'x-procureiq-role': 'category_buyer',
+      'x-procureiq-actor': 'Vikramaditya Rao',
+    };
+
+    try {
+      // Create RFx and invite supplier
+      const rfxRes = await fetch(`http://127.0.0.1:${port}/api/rfx`, {
+        method: 'POST',
+        headers: ownerHeaders,
+        body: JSON.stringify({
+          code: 'IDEMP-01',
+          title: 'Idempotency & Vault Isolation RFx',
+          lineItems: [
+            {
+              id: 'ITEM-IDEMP-1',
+              code: 'SKU-IDEMP-1',
+              description: 'Precision Corrugated Shipper',
+              category: 'Packaging',
+              quantity: 50000,
+              standardUom: 'Piece',
+              baselineUnitPriceInr: 65.0,
+            },
+          ],
+        }),
+      });
+      assert.equal(rfxRes.status, 201);
+      const rfxId = 'RFX-IDEMP-01';
+
+      const supRes = await fetch(`http://127.0.0.1:${port}/api/rfx/${rfxId}/suppliers`, {
+        method: 'POST',
+        headers: ownerHeaders,
+        body: JSON.stringify({
+          id: 'V-IDEMP-SUP',
+          name: 'Deccan Packaging Pvt Ltd',
+          contactEmail: 'quotes@deccanpack.in',
+          location: 'Hyderabad',
+        }),
+      });
+      assert.equal(supRes.status, 201);
+
+      const uploadPayload = {
+        supplierId: 'V-IDEMP-SUP',
+        fileName: 'Deccan_Quote_V1.csv',
+        quotedItems: [
+          { itemId: 'ITEM-IDEMP-1', unitPrice: 61.25, currency: 'INR', uom: 'Piece' },
+        ],
+      };
+
+      // 4a: First upload creates Version 1 with idempotentDuplicate=false
+      const upload1Res = await fetch(
+        `http://127.0.0.1:${port}/api/rfx/${rfxId}/documents`,
+        {
+          method: 'POST',
+          headers: ownerHeaders,
+          body: JSON.stringify(uploadPayload),
+        }
+      );
+      assert.equal(upload1Res.status, 201);
+      const upload1Body = (await upload1Res.json()) as {
+        idempotentDuplicate: boolean;
+        document: { id: string; latestVersionNumber: number };
+        documentVersion: { id: string; versionNumber: number; sha256ContentHash: string };
+        extractionJob: { id: string };
+        quotation: { id: string };
+      };
+      assert.equal(upload1Body.idempotentDuplicate, false);
+      assert.equal(upload1Body.documentVersion.versionNumber, 1);
+
+      // 4b: Re-uploading the exact same payload (identical SHA-256 content hash) returns Version 1 idempotently without creating Version 2
+      const upload2Res = await fetch(
+        `http://127.0.0.1:${port}/api/rfx/${rfxId}/documents`,
+        {
+          method: 'POST',
+          headers: ownerHeaders,
+          body: JSON.stringify(uploadPayload),
+        }
+      );
+      assert.equal(upload2Res.status, 201);
+      const upload2Body = (await upload2Res.json()) as {
+        idempotentDuplicate: boolean;
+        document: { id: string; latestVersionNumber: number };
+        documentVersion: { id: string; versionNumber: number; sha256ContentHash: string };
+        extractionJob: { id: string };
+        quotation: { id: string };
+      };
+      assert.equal(upload2Body.idempotentDuplicate, true);
+      assert.equal(upload2Body.documentVersion.versionNumber, 1);
+      assert.equal(upload2Body.documentVersion.id, upload1Body.documentVersion.id);
+      assert.equal(upload2Body.extractionJob.id, upload1Body.extractionJob.id);
+      assert.equal(upload2Body.quotation.id, upload1Body.quotation.id);
+
+      // Verify only 1 document version and 1 quotation exist
+      const docsRes = await fetch(
+        `http://127.0.0.1:${port}/api/rfx/${rfxId}/documents`,
+        { headers: ownerHeaders }
+      );
+      const docsBody = (await docsRes.json()) as {
+        documents: Array<{ versions: Array<{ id: string }> }>;
+      };
+      assert.equal(docsBody.documents[0]?.versions.length, 1);
+
+      // 4c: Owning tenant can retrieve private document version bytes and verify SHA-256 hash
+      const docId = upload1Body.document.id;
+      const verId = upload1Body.documentVersion.id;
+      const contentOwnerRes = await fetch(
+        `http://127.0.0.1:${port}/api/rfx/${rfxId}/documents/${docId}/versions/${verId}/content`,
+        { headers: ownerHeaders }
+      );
+      assert.equal(contentOwnerRes.status, 200);
+      const contentOwnerBody = (await contentOwnerRes.json()) as {
+        sha256ContentHash: string;
+        storageBucket: string;
+        base64Content: string;
+      };
+      assert.equal(
+        contentOwnerBody.sha256ContentHash,
+        upload1Body.documentVersion.sha256ContentHash
+      );
+      assert.equal(contentOwnerBody.storageBucket, 'supplier-documents-vault');
+      assert.ok(Buffer.from(contentOwnerBody.base64Content, 'base64').byteLength > 20);
+
+      // 4d: Cross-tenant intruder attempting to download private document bytes is blocked with 403 CROSS_ORGANISATION_ACCESS_DENIED
+      const intruderRes = await fetch(
+        `http://127.0.0.1:${port}/api/rfx/${rfxId}/documents/${docId}/versions/${verId}/content`,
+        {
+          headers: {
+            'x-procureiq-org-id': 'ORG-INTRUDER-TENANT',
+            'x-procureiq-env': 'operational',
+            'x-procureiq-role': 'category_buyer',
+          },
+        }
+      );
+      assert.equal(intruderRes.status, 403);
+      const intruderBody = (await intruderRes.json()) as { error: { code: string } };
+      assert.equal(intruderBody.error.code, 'CROSS_ORGANISATION_ACCESS_DENIED');
+
+      // 4e: Sandbox environment attempting to read operational vault bytes is blocked with 403 ENVIRONMENT_BOUNDARY_VIOLATION
+      const crossEnvVaultRes = await fetch(
+        `http://127.0.0.1:${port}/api/rfx/${rfxId}/documents/${docId}/versions/${verId}/content`,
+        {
+          headers: {
+            'x-procureiq-org-id': 'ORG-VAULT-OWNER',
+            'x-procureiq-env': 'sandbox',
+            'x-procureiq-role': 'category_buyer',
+          },
+        }
+      );
+      assert.equal(crossEnvVaultRes.status, 403);
+      const crossEnvVaultBody = (await crossEnvVaultRes.json()) as {
+        error: { code: string };
+      };
+      assert.equal(crossEnvVaultBody.error.code, 'ENVIRONMENT_BOUNDARY_VIOLATION');
+
+      // 4f: Verify no public storage URL is ever exposed and document version deletion is rejected with 403 DOCUMENT_VERSION_IMMUTABLE
+      const contentCheckRes = await fetch(
+        `http://127.0.0.1:${port}/api/rfx/${rfxId}/documents/${docId}/versions/${verId}/content`,
+        { headers: ownerHeaders }
+      );
+      const contentCheckBody = (await contentCheckRes.json()) as {
+        publicUrl: string | null;
+        accessControl: string;
+      };
+      assert.equal(contentCheckBody.publicUrl, null);
+      assert.equal(contentCheckBody.accessControl, 'private_authenticated_stream');
+
+      const deleteVerRes = await fetch(
+        `http://127.0.0.1:${port}/api/rfx/${rfxId}/documents/${docId}/versions/${verId}`,
+        {
+          method: 'DELETE',
+          headers: ownerHeaders,
+        }
+      );
+      assert.equal(deleteVerRes.status, 403);
+      const deleteVerBody = (await deleteVerRes.json()) as { error: { code: string } };
+      assert.equal(deleteVerBody.error.code, 'DOCUMENT_VERSION_IMMUTABLE');
+
+      // 4g: Reject path-traversal filenames (400) and disallowed executable extensions (415)
+      const traversalRes = await fetch(
+        `http://127.0.0.1:${port}/api/rfx/${rfxId}/documents`,
+        {
+          method: 'POST',
+          headers: ownerHeaders,
+          body: JSON.stringify({
+            supplierId: 'V-IDEMP-SUP',
+            fileName: '../../etc/passwd.csv',
+            rawTextContent: 'Item_ID,Price\nITEM-IDEMP-1,60',
+          }),
+        }
+      );
+      assert.equal(traversalRes.status, 400);
+      const traversalBody = (await traversalRes.json()) as { error: { code: string } };
+      assert.equal(traversalBody.error.code, 'INVALID_DOCUMENT_FILENAME');
+
+      const badMimeRes = await fetch(
+        `http://127.0.0.1:${port}/api/rfx/${rfxId}/documents`,
+        {
+          method: 'POST',
+          headers: ownerHeaders,
+          body: JSON.stringify({
+            supplierId: 'V-IDEMP-SUP',
+            fileName: 'Malicious_Payload.exe',
+            rawTextContent: 'MZ-fake-executable',
+          }),
+        }
+      );
+      assert.equal(badMimeRes.status, 415);
+      const badMimeBody = (await badMimeRes.json()) as { error: { code: string } };
+      assert.equal(badMimeBody.error.code, 'UNSUPPORTED_DOCUMENT_MEDIA_TYPE');
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
+
+  it('5. Verifies asymmetric RS256 and ES256 Supabase JWTs, kid-based key rotation, issuer/audience/nbf validation, service_role rejection, and user_metadata/header role escalation blocks', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // Generate ephemeral RSA (RS256) and ECDSA P-256 (ES256) key pairs for key-rotation verification
+    const rsaPair = crypto.generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const ecPair = crypto.generateKeyPairSync('ec', {
+      namedCurve: 'prime256v1',
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+
+    const keyRing = {
+      'kid-rsa-2026-v1': {
+        kid: 'kid-rsa-2026-v1',
+        alg: 'RS256' as const,
+        key: rsaPair.publicKey,
+      },
+      'kid-ec-2026-v2': {
+        kid: 'kid-ec-2026-v2',
+        alg: 'ES256' as const,
+        key: ecPair.publicKey,
+      },
+    };
+    const expectedIssuer = 'https://procureiq-dedicated.supabase.co/auth/v1';
+
+    // 5a: Verify RS256 token signed with kid-rsa-2026-v1
+    const rs256Token = signAsymmetricJwtToken(
+      {
+        sub: 'USR-RSA-01',
+        iss: expectedIssuer,
+        aud: 'authenticated',
+        exp: nowSec + 3600,
+        app_metadata: {
+          org_id: 'ORG-ASYM-ALPHA',
+          procureiq_role: 'category_buyer',
+        },
+      },
+      rsaPair.privateKey,
+      { alg: 'RS256', kid: 'kid-rsa-2026-v1' }
+    );
+    const verifiedRsa = verifySupabaseJwtToken(rs256Token, {
+      keysByKid: keyRing,
+      expectedIssuer,
+      expectedAudience: 'authenticated',
+    });
+    assert.equal(verifiedRsa.sub, 'USR-RSA-01');
+
+    // 5b: Verify ES256 token signed with rotated key kid-ec-2026-v2
+    const es256Token = signAsymmetricJwtToken(
+      {
+        sub: 'USR-EC-02',
+        iss: expectedIssuer,
+        aud: 'authenticated',
+        exp: nowSec + 3600,
+        app_metadata: {
+          org_id: 'ORG-ASYM-ALPHA',
+          procureiq_role: 'procurement_head',
+        },
+      },
+      ecPair.privateKey,
+      { alg: 'ES256', kid: 'kid-ec-2026-v2' }
+    );
+    const verifiedEc = verifySupabaseJwtToken(es256Token, {
+      keysByKid: keyRing,
+      expectedIssuer,
+      expectedAudience: 'authenticated',
+    });
+    assert.equal(verifiedEc.sub, 'USR-EC-02');
+
+    // 5c: Reject token with unknown kid during key rotation -> 401 UNKNOWN_JWT_KEY_ID
+    const unknownKidToken = signAsymmetricJwtToken(
+      {
+        sub: 'USR-EC-02',
+        iss: expectedIssuer,
+        aud: 'authenticated',
+        exp: nowSec + 3600,
+      },
+      ecPair.privateKey,
+      { alg: 'ES256', kid: 'kid-revoked-2025' }
+    );
+    assert.throws(
+      () =>
+        verifySupabaseJwtToken(unknownKidToken, {
+          keysByKid: keyRing,
+          expectedIssuer,
+        }),
+      (err: { code?: string }) => err.code === 'UNKNOWN_JWT_KEY_ID'
+    );
+
+    // 5d: Reject token with wrong issuer (iss) or wrong audience (aud)
+    const wrongIssuerToken = signAsymmetricJwtToken(
+      {
+        sub: 'USR-EC-02',
+        iss: 'https://attacker-project.supabase.co/auth/v1',
+        aud: 'authenticated',
+        exp: nowSec + 3600,
+      },
+      ecPair.privateKey,
+      { alg: 'ES256', kid: 'kid-ec-2026-v2' }
+    );
+    assert.throws(
+      () =>
+        verifySupabaseJwtToken(wrongIssuerToken, {
+          keysByKid: keyRing,
+          expectedIssuer,
+        }),
+      (err: { code?: string }) => err.code === 'INVALID_JWT_ISSUER'
+    );
+
+    const wrongAudToken = signAsymmetricJwtToken(
+      {
+        sub: 'USR-EC-02',
+        iss: expectedIssuer,
+        aud: 'anon',
+        exp: nowSec + 3600,
+      },
+      ecPair.privateKey,
+      { alg: 'ES256', kid: 'kid-ec-2026-v2' }
+    );
+    assert.throws(
+      () =>
+        verifySupabaseJwtToken(wrongAudToken, {
+          keysByKid: keyRing,
+          expectedIssuer,
+          expectedAudience: 'authenticated',
+        }),
+      (err: { code?: string }) => err.code === 'INVALID_JWT_AUDIENCE'
+    );
+
+    // 5e: Verify HTTP API rejects service_role token, user_metadata role escalation, and x-procureiq-role header escalation
+    const prevKeysJson = process.env.SUPABASE_JWT_KEYS_JSON;
+    const prevIssuer = process.env.SUPABASE_JWT_ISSUER;
+    process.env.SUPABASE_JWT_KEYS_JSON = JSON.stringify(keyRing);
+    process.env.SUPABASE_JWT_ISSUER = expectedIssuer;
+
+    const prodEnv = loadAndValidateEnv({ NODE_ENV: 'production' });
+    const { app } = createApiApp({ env: prodEnv });
+    const srv = http.createServer(app);
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const port = (srv.address() as AddressInfo).port;
+
+    try {
+      // Service-role token used on client API -> 403 SERVICE_ROLE_TOKEN_FORBIDDEN
+      const serviceRoleToken = signAsymmetricJwtToken(
+        {
+          sub: 'SERVICE-ADMIN',
+          iss: expectedIssuer,
+          aud: 'authenticated',
+          role: 'service_role',
+          exp: nowSec + 3600,
+          app_metadata: { org_id: 'ORG-ASYM-ALPHA' },
+        },
+        ecPair.privateKey,
+        { alg: 'ES256', kid: 'kid-ec-2026-v2' }
+      );
+      const srRes = await fetch(`http://127.0.0.1:${port}/api/context`, {
+        headers: { Authorization: `Bearer ${serviceRoleToken}` },
+      });
+      assert.equal(srRes.status, 403);
+      const srBody = (await srRes.json()) as { error: { code: string } };
+      assert.equal(srBody.error.code, 'SERVICE_ROLE_TOKEN_FORBIDDEN');
+
+      // User attempting to escalate from 'auditor' in app_metadata to 'procurement_head' via user_metadata -> 403 ROLE_ESCALATION_FORBIDDEN
+      const userMetaEscalationToken = signAsymmetricJwtToken(
+        {
+          sub: 'USR-AUDITOR-01',
+          iss: expectedIssuer,
+          aud: 'authenticated',
+          exp: nowSec + 3600,
+          app_metadata: {
+            org_id: 'ORG-ASYM-ALPHA',
+            procureiq_role: 'auditor',
+          },
+          user_metadata: {
+            full_name: 'Malicious Auditor',
+            procureiq_role: 'procurement_head',
+          },
+        },
+        ecPair.privateKey,
+        { alg: 'ES256', kid: 'kid-ec-2026-v2' }
+      );
+      const metaEscRes = await fetch(`http://127.0.0.1:${port}/api/context`, {
+        headers: { Authorization: `Bearer ${userMetaEscalationToken}` },
+      });
+      assert.equal(metaEscRes.status, 403);
+      const metaEscBody = (await metaEscRes.json()) as { error: { code: string } };
+      assert.equal(metaEscBody.error.code, 'ROLE_ESCALATION_FORBIDDEN');
+
+      // Valid auditor JWT attempting to escalate role via x-procureiq-role header -> 403 ROLE_ESCALATION_FORBIDDEN
+      const validAuditorToken = signAsymmetricJwtToken(
+        {
+          sub: 'USR-AUDITOR-01',
+          iss: expectedIssuer,
+          aud: 'authenticated',
+          exp: nowSec + 3600,
+          app_metadata: {
+            org_id: 'ORG-ASYM-ALPHA',
+            procureiq_role: 'auditor',
+          },
+        },
+        ecPair.privateKey,
+        { alg: 'ES256', kid: 'kid-ec-2026-v2' }
+      );
+      const hdrEscRes = await fetch(`http://127.0.0.1:${port}/api/context`, {
+        headers: {
+          Authorization: `Bearer ${validAuditorToken}`,
+          'x-procureiq-role': 'procurement_head',
+        },
+      });
+      assert.equal(hdrEscRes.status, 403);
+      const hdrEscBody = (await hdrEscRes.json()) as { error: { code: string } };
+      assert.equal(hdrEscBody.error.code, 'ROLE_ESCALATION_FORBIDDEN');
+    } finally {
+      if (prevKeysJson === undefined) {
+        delete process.env.SUPABASE_JWT_KEYS_JSON;
+      } else {
+        process.env.SUPABASE_JWT_KEYS_JSON = prevKeysJson;
+      }
+      if (prevIssuer === undefined) {
+        delete process.env.SUPABASE_JWT_ISSUER;
+      } else {
+        process.env.SUPABASE_JWT_ISSUER = prevIssuer;
+      }
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
+
+  it('6. Verifies all 4 states of the Persistence Architecture Truth Table in SupabasePostgresAdapter (NOT_CONFIGURED, REACHABLE_SCHEMA_UNVERIFIED, SCHEMA_VERIFIED_READ_WRITE_UNVERIFIED, and CONNECTED)', async () => {
+    // State 1: In-memory development mode (NOT_CONFIGURED)
+    const state1Env = loadAndValidateEnv({ NODE_ENV: 'test', SUPABASE_URL: '', SUPABASE_ANON_KEY: '' });
+    const state1Adapter = new SupabasePostgresAdapter(state1Env);
+    const h1 = await state1Adapter.checkHealth();
+    assert.equal(h1.status, 'NOT_CONFIGURED');
+    assert.equal(h1.configured, false);
+    assert.equal(h1.schemaVerified, false);
+    assert.equal(h1.readWriteVerified, false);
+    assert.equal(h1.persistentStorageActive, false);
+    assert.equal(h1.activeStorageEngine, 'in_memory_ephemeral');
+
+    // Create a local stub HTTP server to simulate Supabase PostgREST responses for States 2, 3, and 4
+    let mockHttpStatus = 404;
+    const mockSupabaseSrv = http.createServer((_req, res) => {
+      res.writeHead(mockHttpStatus, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(mockHttpStatus === 200 ? [{ id: 'ORG-1' }] : { message: 'Not Found' }));
+    });
+    await new Promise<void>((resolve) => mockSupabaseSrv.listen(0, '127.0.0.1', () => resolve()));
+    const mockPort = (mockSupabaseSrv.address() as AddressInfo).port;
+
+    try {
+      const configuredEnv = loadAndValidateEnv({
+        NODE_ENV: 'test',
+        SUPABASE_URL: `http://127.0.0.1:${mockPort}`,
+        SUPABASE_ANON_KEY: 'test-anon-key-for-truth-table',
+      });
+
+      // State 2: Credentials present & endpoint reachable, but schema not deployed (HTTP 404 -> REACHABLE_SCHEMA_UNVERIFIED)
+      mockHttpStatus = 404;
+      const state2Adapter = new SupabasePostgresAdapter(configuredEnv);
+      const h2 = await state2Adapter.checkHealth();
+      assert.equal(h2.status, 'REACHABLE_SCHEMA_UNVERIFIED');
+      assert.equal(h2.configured, true);
+      assert.equal(h2.endpointReachable, true);
+      assert.equal(h2.schemaVerified, false);
+      assert.equal(h2.readWriteVerified, false);
+      assert.equal(h2.persistentStorageActive, false);
+      assert.equal(h2.activeStorageEngine, 'in_memory_ephemeral');
+
+      // State 3: Schema verified (HTTP 200), but PostgreSQL repositories / read-write not bound (SCHEMA_VERIFIED_READ_WRITE_UNVERIFIED)
+      mockHttpStatus = 200;
+      const state3Adapter = new SupabasePostgresAdapter(configuredEnv, {
+        postgresRepositoryBound: false,
+        readWriteVerified: false,
+      });
+      const h3 = await state3Adapter.checkHealth();
+      assert.equal(h3.status, 'SCHEMA_VERIFIED_READ_WRITE_UNVERIFIED');
+      assert.equal(h3.configured, true);
+      assert.equal(h3.endpointReachable, true);
+      assert.equal(h3.schemaVerified, true);
+      assert.equal(h3.readWriteVerified, false);
+      assert.equal(h3.persistentStorageActive, false);
+      assert.equal(h3.activeStorageEngine, 'in_memory_ephemeral');
+
+      // State 4: Schema verified AND read/write + PostgreSQL repositories bound (CONNECTED)
+      const state4Adapter = new SupabasePostgresAdapter(configuredEnv, {
+        postgresRepositoryBound: true,
+        readWriteVerified: true,
+      });
+      const h4 = await state4Adapter.checkHealth();
+      assert.equal(h4.status, 'CONNECTED');
+      assert.equal(h4.configured, true);
+      assert.equal(h4.endpointReachable, true);
+      assert.equal(h4.schemaVerified, true);
+      assert.equal(h4.readWriteVerified, true);
+      assert.equal(h4.postgresRepositoryBound, true);
+      assert.equal(h4.persistentStorageActive, true);
+      assert.equal(h4.activeStorageEngine, 'supabase_postgres_persistent');
+    } finally {
+      await new Promise<void>((resolve) => mockSupabaseSrv.close(() => resolve()));
+    }
+  });
+});
+
+describe('Phase F.3 Stage 1 & Stage 2 — Provider-Neutral PostgreSQL Configuration, Native Health Checks & Persistent PostgresPhaseF2RepositoryRegistry', () => {
+  it('1. Validates DATABASE_PROVIDER=postgres|supabase|nhost, blocks superuser POSTGRES_APP_ROLE, flags VITE_NHOST_ADMIN_SECRET leaks, and never exposes admin secrets in /api/health', async () => {
+    // 1a: Valid Nhost Starter server-side configuration
+    const nhostEnv = loadAndValidateEnv({
+      NODE_ENV: 'test',
+      DATABASE_PROVIDER: 'nhost',
+      POSTGRES_APP_ROLE: 'procureiq_app',
+      NHOST_SUBDOMAIN: 'procureiq-dev',
+      NHOST_REGION: 'ap-south-1',
+      NHOST_POSTGRES_URL:
+        'postgresql://procureiq_user:super-secret-db-pass@procureiq-dev.db.ap-south-1.nhost.run:5432/procureiq_dev',
+      NHOST_ADMIN_SECRET: 'nhost-admin-secret-DO-NOT-LEAK',
+      NHOST_JWT_SECRET: 'nhost-jwt-secret-DO-NOT-LEAK',
+    });
+    assert.equal(nhostEnv.databaseProvider, 'nhost');
+    assert.equal(nhostEnv.postgres.configured, true);
+    assert.equal(nhostEnv.postgres.appRole, 'procureiq_app');
+    assert.equal(nhostEnv.nhost.configured, true);
+    assert.equal(nhostEnv.nhost.adminSecretConfigured, true);
+    assert.equal(nhostEnv.nhost.jwtSecretConfigured, true);
+    assert.equal(
+      nhostEnv.nhost.authUrl,
+      'https://procureiq-dev.auth.ap-south-1.nhost.run/v1'
+    );
+    assert.equal(
+      nhostEnv.nhost.storageUrl,
+      'https://procureiq-dev.storage.ap-south-1.nhost.run/v1'
+    );
+
+    // 1b: Invalid DATABASE_PROVIDER, superuser POSTGRES_APP_ROLE, and VITE_NHOST_ADMIN_SECRET must emit errors
+    const invalidEnv = loadAndValidateEnv({
+      NODE_ENV: 'test',
+      DATABASE_PROVIDER: 'invalid_provider',
+      POSTGRES_APP_ROLE: 'postgres',
+      VITE_NHOST_ADMIN_SECRET: 'leaked-nhost-admin-secret',
+      VITE_HASURA_GRAPHQL_ADMIN_SECRET: 'leaked-hasura-secret',
+    });
+    const errorVars = invalidEnv.validationIssues
+      .filter((i) => i.severity === 'error')
+      .map((i) => i.variable);
+    assert.ok(errorVars.includes('DATABASE_PROVIDER'));
+    assert.ok(errorVars.includes('POSTGRES_APP_ROLE'));
+    assert.ok(errorVars.includes('VITE_*'));
+    assert.equal(invalidEnv.postgres.appRole, 'procureiq_app');
+
+    // 1c: /api/health with NHOST_POSTGRES_URL in env (but no active pgPool) must report NOT_CONFIGURED and never leak secrets
+    const { app } = createApiApp({ env: nhostEnv });
+    const srv = http.createServer(app);
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const port = (srv.address() as AddressInfo).port;
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/health`);
+      assert.equal(res.status, 200);
+      const rawText = await res.text();
+      assert.equal(rawText.includes('nhost-admin-secret-DO-NOT-LEAK'), false);
+      assert.equal(rawText.includes('nhost-jwt-secret-DO-NOT-LEAK'), false);
+      assert.equal(rawText.includes('super-secret-db-pass'), false);
+
+      const body = JSON.parse(rawText) as SafeHealthResponse;
+      assert.equal(body.persistence.provider, 'nhost');
+      assert.equal(body.persistence.status, 'NOT_CONFIGURED');
+      assert.equal(body.persistence.persistentStorageActive, false);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
+
+  it('2. Verifies PostgreSQL-native 4-state health checks via pgPool (NOT_CONFIGURED, REACHABLE_SCHEMA_UNVERIFIED, SCHEMA_VERIFIED_READ_WRITE_UNVERIFIED, and CONNECTED)', async () => {
+    const nhostEnv = loadAndValidateEnv({
+      NODE_ENV: 'test',
+      DATABASE_PROVIDER: 'nhost',
+      POSTGRES_APP_ROLE: 'procureiq_app',
+      NHOST_POSTGRES_URL:
+        'postgresql://procureiq_user:pass@procureiq-dev.db.ap-south-1.nhost.run:5432/procureiq_dev',
+    });
+
+    // State 2: Pool reachable (SELECT 1 succeeds), but only 10 of 26 Phase F.2 tables exist
+    const partialSchemaPool = new StatefulMockPostgresPool({
+      deployedTables: REQUIRED_PHASE_F2_TABLES.slice(0, 10),
+    });
+    const state2Adapter = new SupabasePostgresAdapter(nhostEnv, {
+      pgPool: partialSchemaPool,
+      postgresRepositoryBound: false,
+    });
+    const h2 = await state2Adapter.checkHealth();
+    assert.equal(h2.status, 'REACHABLE_SCHEMA_UNVERIFIED');
+    assert.equal(h2.provider, 'nhost');
+    assert.equal(h2.endpointReachable, true);
+    assert.equal(h2.schemaVerified, false);
+    assert.equal(h2.verifiedTablesCount, 10);
+    assert.equal(h2.readWriteVerified, false);
+    assert.equal(h2.persistentStorageActive, false);
+
+    // State 3: All 26 tables exist in information_schema.tables, but PostgresPhaseF2RepositoryRegistry is not bound
+    const fullSchemaPool = new StatefulMockPostgresPool({
+      deployedTables: REQUIRED_PHASE_F2_TABLES,
+    });
+    const state3Adapter = new SupabasePostgresAdapter(nhostEnv, {
+      pgPool: fullSchemaPool,
+      postgresRepositoryBound: false,
+      executeLiveReadWriteProbe: false,
+    });
+    const h3 = await state3Adapter.checkHealth();
+    assert.equal(h3.status, 'SCHEMA_VERIFIED_READ_WRITE_UNVERIFIED');
+    assert.equal(h3.endpointReachable, true);
+    assert.equal(h3.schemaVerified, true);
+    assert.equal(h3.verifiedTablesCount, 26);
+    assert.equal(h3.readWriteVerified, false);
+    assert.equal(h3.persistentStorageActive, false);
+
+    // State 4: All 26 tables exist, PostgresPhaseF2RepositoryRegistry is bound, and live transactional non-superuser probe passes
+    const state4Adapter = new SupabasePostgresAdapter(nhostEnv, {
+      pgPool: fullSchemaPool,
+      postgresRepositoryBound: true,
+      executeLiveReadWriteProbe: true,
+    });
+    const h4 = await state4Adapter.checkHealth();
+    assert.equal(h4.status, 'CONNECTED');
+    assert.equal(h4.provider, 'nhost');
+    assert.equal(h4.mode, 'nhost_postgres_direct');
+    assert.equal(h4.endpointReachable, true);
+    assert.equal(h4.schemaVerified, true);
+    assert.equal(h4.verifiedTablesCount, 26);
+    assert.equal(h4.readWriteVerified, true);
+    assert.equal(h4.postgresRepositoryBound, true);
+    assert.equal(h4.persistentStorageActive, true);
+    assert.equal(h4.activeStorageEngine, 'supabase_postgres_persistent');
+  });
+
+  it('3. Persists complete procurement lifecycle through PostgresPhaseF2RepositoryRegistry and recovers all records across simulated process restarts', async () => {
+    const env = loadAndValidateEnv({
+      NODE_ENV: 'test',
+      DATABASE_PROVIDER: 'nhost',
+      POSTGRES_APP_ROLE: 'procureiq_app',
+      NHOST_POSTGRES_URL:
+        'postgresql://procureiq_user:pass@procureiq-dev.db.ap-south-1.nhost.run:5432/procureiq_dev',
+    });
+    const sharedPgPool = new StatefulMockPostgresPool();
+    const sharedObjectStore = new InMemoryPrivateBinaryObjectStore();
+
+    const headersBuyer = {
+      'Content-Type': 'application/json',
+      'x-procureiq-org-id': 'ORG-NHOST-PERSIST',
+      'x-procureiq-env': 'operational',
+      'x-procureiq-role': 'category_buyer',
+      'x-procureiq-actor': 'Ananya Sharma (Category Buyer)',
+    };
+    const headersHead = {
+      ...headersBuyer,
+      'x-procureiq-role': 'procurement_head',
+      'x-procureiq-actor': 'Rajeshwari Menon (Procurement Head)',
+    };
+    const headersFinance = {
+      ...headersBuyer,
+      'x-procureiq-role': 'finance_controller',
+      'x-procureiq-actor': 'Siddharth Verma (Finance Controller)',
+    };
+
+    let createdRfxId = '';
+    let uploadedDocId = '';
+    let uploadedVersionId = '';
+    let expectedSha256 = '';
+
+    // --- PROCESS INSTANCE 1: Create RFx, invite supplier, upload document, run scenario, and sign off 3-stage award ---
+    const instance1 = createApiApp({
+      env,
+      pgPool: sharedPgPool,
+      objectStore: sharedObjectStore,
+    });
+    assert.ok(instance1.f2Repositories instanceof PostgresPhaseF2RepositoryRegistry);
+
+    const srv1 = http.createServer(instance1.app);
+    await new Promise<void>((resolve) => srv1.listen(0, '127.0.0.1', () => resolve()));
+    const port1 = (srv1.address() as AddressInfo).port;
+
+    try {
+      // Verify /api/health reports CONNECTED with persistentStorageActive=true
+      const healthRes = await fetch(`http://127.0.0.1:${port1}/api/health`);
+      const healthBody = (await healthRes.json()) as SafeHealthResponse;
+      assert.equal(healthBody.persistence.status, 'CONNECTED');
+      assert.equal(healthBody.persistence.persistentStorageActive, true);
+      assert.equal(healthBody.persistence.postgresRepositoryBound, true);
+
+      // Create RFx with 2 line items
+      const createRes = await fetch(`http://127.0.0.1:${port1}/api/rfx`, {
+        method: 'POST',
+        headers: headersBuyer,
+        body: JSON.stringify({
+          code: 'NHOST-PKG-2026',
+          title: 'Nhost Persistent Corrugated Packaging RFx',
+          lineItems: [
+            {
+              id: 'NH-ITEM-1',
+              code: 'SKU-NH-001',
+              description: '5-Ply Master Carton',
+              category: 'Corrugated',
+              quantity: 1000,
+              standardUom: 'Box',
+              baselineUnitPriceInr: 75,
+            },
+            {
+              id: 'NH-ITEM-2',
+              code: 'SKU-NH-002',
+              description: '3-Ply Inner Partition',
+              category: 'Corrugated',
+              quantity: 2000,
+              standardUom: 'Piece',
+              baselineUnitPriceInr: 22,
+            },
+          ],
+        }),
+      });
+      assert.equal(createRes.status, 201);
+      const createBody = (await createRes.json()) as {
+        rfx: { id: string };
+        persistence: { storageMode: string; persistentDatabaseConnected: boolean };
+      };
+      createdRfxId = createBody.rfx.id;
+      assert.equal(createBody.persistence.storageMode, 'verified_persistent_database');
+      assert.equal(createBody.persistence.persistentDatabaseConnected, true);
+
+      // Invite supplier
+      const supRes = await fetch(
+        `http://127.0.0.1:${port1}/api/rfx/${createdRfxId}/suppliers`,
+        {
+          method: 'POST',
+          headers: headersBuyer,
+          body: JSON.stringify({
+            id: 'V-NHOST-1',
+            name: 'Godavari Packaging Pvt Ltd',
+            shortName: 'Godavari Pkg',
+            location: 'Hyderabad',
+            contactPerson: 'K. Srinivas',
+            contactEmail: 'srinivas@godavaripkg.in',
+          }),
+        }
+      );
+      assert.equal(supRes.status, 201);
+
+      // Upload supplier quotation document
+      const docRes = await fetch(
+        `http://127.0.0.1:${port1}/api/rfx/${createdRfxId}/documents`,
+        {
+          method: 'POST',
+          headers: headersBuyer,
+          body: JSON.stringify({
+            supplierId: 'V-NHOST-1',
+            fileName: 'Godavari_Quotation_Rev1.csv',
+            quotedItems: [
+              { itemId: 'NH-ITEM-1', unitPrice: 68.0, currency: 'INR', uom: 'Box' },
+              { itemId: 'NH-ITEM-2', unitPrice: 19.5, currency: 'INR', uom: 'Piece' },
+            ],
+          }),
+        }
+      );
+      assert.equal(docRes.status, 201);
+      const docBody = (await docRes.json()) as {
+        idempotentDuplicate: boolean;
+        document: { id: string };
+        documentVersion: { id: string; sha256ContentHash: string };
+      };
+      assert.equal(docBody.idempotentDuplicate, false);
+      uploadedDocId = docBody.document.id;
+      uploadedVersionId = docBody.documentVersion.id;
+      expectedSha256 = docBody.documentVersion.sha256ContentHash;
+
+      // Evaluate scenario & promote + sign off all 3 sequential award stages
+      const evalRes = await fetch(
+        `http://127.0.0.1:${port1}/api/rfx/${createdRfxId}/scenarios/evaluate`,
+        {
+          method: 'POST',
+          headers: headersBuyer,
+          body: JSON.stringify({
+            name: 'Nhost Split Evaluation',
+            strategy: 'cheapest_eligible_split',
+          }),
+        }
+      );
+      assert.equal(evalRes.status, 200);
+
+      const promoteRes = await fetch(
+        `http://127.0.0.1:${port1}/api/rfx/${createdRfxId}/award-recommendation`,
+        {
+          method: 'POST',
+          headers: headersBuyer,
+          body: JSON.stringify({
+            action: 'promote_active_scenario',
+            comment: 'Promoting for 3-stage sign-off',
+          }),
+        }
+      );
+      assert.equal(promoteRes.status, 200);
+
+      for (const [stageId, hdrs] of [
+        ['STAGE_1_BUYER', headersBuyer],
+        ['STAGE_2_HEAD', headersHead],
+        ['STAGE_3_FINANCE', headersFinance],
+      ] as const) {
+        const signRes = await fetch(
+          `http://127.0.0.1:${port1}/api/rfx/${createdRfxId}/award-recommendation`,
+          {
+            method: 'POST',
+            headers: hdrs,
+            body: JSON.stringify({
+              action: 'signoff_stage',
+              stageId,
+              comment: `Approved ${stageId}`,
+            }),
+          }
+        );
+        assert.equal(signRes.status, 200);
+      }
+    } finally {
+      await new Promise<void>((resolve) => srv1.close(() => resolve()));
+    }
+
+    // --- PROCESS INSTANCE 2 (SIMULATED PROCESS RESTART): New Express app bound to same PostgreSQL pool ---
+    const instance2 = createApiApp({
+      env,
+      pgPool: sharedPgPool,
+      objectStore: sharedObjectStore,
+    });
+    const srv2 = http.createServer(instance2.app);
+    await new Promise<void>((resolve) => srv2.listen(0, '127.0.0.1', () => resolve()));
+    const port2 = (srv2.address() as AddressInfo).port;
+
+    try {
+      // 1. Recover RFx event and verify line items, suppliers, and quote cells survived restart
+      const rfxRes = await fetch(
+        `http://127.0.0.1:${port2}/api/rfx/${createdRfxId}`,
+        { headers: headersBuyer }
+      );
+      assert.equal(rfxRes.status, 200);
+      const rfxBody = (await rfxRes.json()) as {
+        rfx: {
+          id: string;
+          lineItems: unknown[];
+          suppliers: unknown[];
+          quoteCells: unknown[];
+        };
+        persistence: { storageMode: string; persistentDatabaseConnected: boolean };
+      };
+      assert.equal(rfxBody.rfx.id, createdRfxId);
+      assert.equal(rfxBody.rfx.lineItems.length, 2);
+      assert.equal(rfxBody.rfx.suppliers.length, 1);
+      assert.equal(rfxBody.rfx.quoteCells.length, 2);
+      assert.equal(rfxBody.persistence.storageMode, 'verified_persistent_database');
+      assert.equal(rfxBody.persistence.persistentDatabaseConnected, true);
+
+      // 2. Recover private document bytes and verify SHA-256 integrity and publicUrl=null
+      const contentRes = await fetch(
+        `http://127.0.0.1:${port2}/api/rfx/${createdRfxId}/documents/${uploadedDocId}/versions/${uploadedVersionId}/content`,
+        { headers: headersBuyer }
+      );
+      assert.equal(contentRes.status, 200);
+      const contentBody = (await contentRes.json()) as {
+        sha256ContentHash: string;
+        publicUrl: string | null;
+        accessControl: string;
+        base64Content: string;
+      };
+      assert.equal(contentBody.sha256ContentHash, expectedSha256);
+      assert.equal(contentBody.publicUrl, null);
+      assert.equal(contentBody.accessControl, 'private_authenticated_stream');
+      assert.ok(Buffer.from(contentBody.base64Content, 'base64').byteLength > 40);
+
+      // 3. Recover 3-stage approved Award Recommendation
+      const awardRes = await fetch(
+        `http://127.0.0.1:${port2}/api/rfx/${createdRfxId}/award-recommendation`,
+        { headers: headersBuyer }
+      );
+      assert.equal(awardRes.status, 200);
+      const awardBody = (await awardRes.json()) as {
+        awardRecommendation: {
+          status: string;
+          approvalStages: Array<{ status: string }>;
+        };
+      };
+      assert.equal(awardBody.awardRecommendation.status, 'approved');
+      assert.equal(
+        awardBody.awardRecommendation.approvalStages.every(
+          (s) => s.status === 'approved'
+        ),
+        true
+      );
+
+      // 4. Recover append-only audit ledger events
+      const auditRes = await fetch(
+        `http://127.0.0.1:${port2}/api/rfx/${createdRfxId}/audit-history`,
+        { headers: headersBuyer }
+      );
+      assert.equal(auditRes.status, 200);
+      const auditBody = (await auditRes.json()) as {
+        count: number;
+        auditEvents: Array<{ storageType: string }>;
+      };
+      assert.ok(auditBody.count >= 6);
+      assert.equal(
+        auditBody.auditEvents.every((e) => e.storageType === 'persistent_server'),
+        true
+      );
+    } finally {
+      await new Promise<void>((resolve) => srv2.close(() => resolve()));
+    }
+  });
+
+  it('4. Enforces non-superuser role without BYPASSRLS, rolls back failed transactions atomically, and resets pooled connection session variables (RESET ALL)', async () => {
+    const pool = new StatefulMockPostgresPool();
+    const ctx: RequestIsolationContext = {
+      orgId: 'ORG-TX-ISOLATION',
+      environmentScope: 'operational',
+      actorIdentity: 'Vikramaditya Rao',
+      actorRole: 'category_buyer',
+      identityResolutionMode: 'trusted_server_session',
+      simulationNotice: 'Test transaction context',
+    };
+
+    // 4a: Attempting to run a transaction with a role that has BYPASSRLS (or superuser) is rejected with 403 RLS_BYPASS_ROLE_FORBIDDEN
+    await assert.rejects(
+      async () => {
+        await executeTenantScopedTransaction(
+          pool,
+          ctx,
+          { appRole: 'bypass_test_role' },
+          async (client) => {
+            await client.query('SELECT 1 AS ok');
+          }
+        );
+      },
+      (err: { statusCode?: number; code?: string }) =>
+        err.statusCode === 403 && err.code === 'RLS_BYPASS_ROLE_FORBIDDEN'
+    );
+
+    // 4b: Mid-transaction failure rolls back uncommitted writes and executes RESET ALL + release()
+    const orgCountBefore = pool.getTableCount('organisations');
+    await assert.rejects(async () => {
+      await executeTenantScopedTransaction(
+        pool,
+        ctx,
+        { appRole: 'procureiq_app' },
+        async (client) => {
+          const now = new Date().toISOString();
+          await client.query(
+            `INSERT INTO public.organisations (id, slug, name, base_currency, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            ['ORG-TX-ISOLATION', 'org-tx-isolation', 'Tx Isolation Org', 'INR', now, now]
+          );
+          throw new Error('SIMULATED_MID_TRANSACTION_FAILURE');
+        }
+      );
+    }, /SIMULATED_MID_TRANSACTION_FAILURE/);
+
+    // Verify uncommitted INSERT was rolled back and connection was returned to pool with clean session state
+    assert.equal(pool.getTableCount('organisations'), orgCountBefore);
+    assert.equal(pool.activeCheckedOutClients, 0);
+    assert.deepEqual(pool.lastReleasedClientSessionVars, {});
+    assert.equal(pool.lastReleasedClientRole, 'postgres');
+  });
+});
+
+
+
 
 
 

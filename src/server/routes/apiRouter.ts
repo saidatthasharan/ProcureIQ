@@ -1168,6 +1168,42 @@ export function createApiRouter(
     }
   });
 
+  router.get(
+    '/rfx/:rfxId/documents/:documentId/versions/:versionId/content',
+    async (req, res, next) => {
+      try {
+        if (!f2Service || !req.isolationContext) {
+          throw new ApiError(500, 'F2_SERVICE_UNAVAILABLE', 'Phase F.2 service is not initialized.');
+        }
+        const contentPayload = await f2Service.getDocumentVersionContent(
+          req.isolationContext,
+          String(req.params.rfxId),
+          String(req.params.documentId),
+          String(req.params.versionId)
+        );
+        res.status(200).json(contentPayload);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.delete(
+    '/rfx/:rfxId/documents/:documentId/versions/:versionId',
+    (req, _res, next) => {
+      try {
+        if (!f2Repositories) {
+          throw new ApiError(500, 'F2_SERVICE_UNAVAILABLE', 'Phase F.2 repository is not initialized.');
+        }
+        f2Repositories.documentVault.attemptIllegalVersionMutationOrDelete(
+          String(req.params.versionId)
+        );
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
   // 5. Extraction Job Status
   router.get('/rfx/:rfxId/extractions', async (req, res, next) => {
     try {
