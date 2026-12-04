@@ -49,13 +49,23 @@ import { createStorageBoundaryRegistry } from '../repositories/storageRepositori
 import {
   signAsymmetricJwtToken,
   signHs256JwtToken,
+  verifyNhostJwtToken,
   verifySupabaseJwtToken,
 } from '../middleware/isolationGuard.ts';
 import { RequestIsolationContext } from '../../types/sandbox.ts';
-import { REQUIRED_PHASE_F2_TABLES } from '../database/migrationRegistry.ts';
-import { executeTenantScopedTransaction } from '../database/postgresClient.ts';
 import {
+  REQUIRED_PHASE_F2_TABLES,
+  validatePhaseF2Migrations,
+} from '../database/migrationRegistry.ts';
+import {
+  createNodePgPool,
+  executeTenantScopedTransaction,
+} from '../database/postgresClient.ts';
+import { parseNhostJwtSecretEnv } from '../config/env.ts';
+import {
+  deriveDeterministicNhostFileId,
   InMemoryPrivateBinaryObjectStore,
+  NhostPrivateBinaryObjectStore,
   PostgresPhaseF2RepositoryRegistry,
   SupabasePrivateBinaryObjectStore,
   validateOrganisationScopedObjectPath,
@@ -3020,7 +3030,7 @@ describe('Phase F.3 Stage 1 & Stage 2 — Provider-Neutral PostgreSQL Configurat
     assert.equal(h4.readWriteVerified, true);
     assert.equal(h4.postgresRepositoryBound, true);
     assert.equal(h4.persistentStorageActive, true);
-    assert.equal(h4.activeStorageEngine, 'supabase_postgres_persistent');
+    assert.equal(h4.activeStorageEngine, 'nhost_postgres_persistent');
   });
 
   it('3. Persists complete procurement lifecycle through PostgresPhaseF2RepositoryRegistry and recovers all records across simulated process restarts', async () => {
@@ -4309,3 +4319,618 @@ describe('Phase F.3 Runtime Integration & Supabase Readiness — Provider Select
     }
   });
 });
+
+// ============================================================================
+// SUITE 12: Phase F.3 Nhost Backend Integration (Mocked & Opt-In Live Gates)
+// ============================================================================
+describe('Suite 12 — Phase F.3 Nhost Backend Integration (Subdomain ywwvkivogfhgkwnzprie, Region ap-south-1)', () => {
+  it('1. Configures explicit Nhost provider (ywwvkivogfhgkwnzprie / ap-south-1), parses Hasura JSON NHOST_JWT_SECRET, and validates Nhost migration compatibility', () => {
+    const hasuraJsonSecret = JSON.stringify({
+      type: 'HS256',
+      key: 'nhost-mumbai-hs256-signing-secret-key-2026-verified',
+      issuer: 'hasura-auth',
+    });
+
+    const parsedJwt = parseNhostJwtSecretEnv(hasuraJsonSecret);
+    assert.equal(
+      parsedJwt.jwtSecret,
+      'nhost-mumbai-hs256-signing-secret-key-2026-verified'
+    );
+    assert.equal(parsedJwt.jwtIssuer, 'hasura-auth');
+    assert.equal(parsedJwt.jwtPublicKeyPem, null);
+
+    const env = loadAndValidateEnv({
+      NODE_ENV: 'production',
+      DATABASE_PROVIDER: 'nhost',
+      POSTGRES_APP_ROLE: 'procureiq_app',
+      NHOST_SUBDOMAIN: 'ywwvkivogfhgkwnzprie',
+      NHOST_REGION: 'ap-south-1',
+      NHOST_POSTGRES_URL:
+        'postgresql://postgres:secret@ywwvkivogfhgkwnzprie.db.ap-south-1.nhost.run:5432/ywwvkivogfhgkwnzprie',
+      NHOST_ADMIN_SECRET: 'nhost-admin-secret-mumbai-do-not-expose',
+      NHOST_JWT_SECRET: hasuraJsonSecret,
+    });
+
+    assert.equal(env.databaseProvider, 'nhost');
+    assert.equal(env.nhost.configured, true);
+    assert.equal(env.nhost.subdomain, 'ywwvkivogfhgkwnzprie');
+    assert.equal(env.nhost.region, 'ap-south-1');
+    assert.equal(
+      env.nhost.graphqlUrl,
+      'https://ywwvkivogfhgkwnzprie.hasura.ap-south-1.nhost.run/v1/graphql'
+    );
+    assert.equal(
+      env.nhost.authUrl,
+      'https://ywwvkivogfhgkwnzprie.auth.ap-south-1.nhost.run/v1'
+    );
+    assert.equal(
+      env.nhost.storageUrl,
+      'https://ywwvkivogfhgkwnzprie.storage.ap-south-1.nhost.run/v1'
+    );
+    assert.equal(
+      env.nhost.postgresUrl,
+      'postgresql://postgres:secret@ywwvkivogfhgkwnzprie.db.ap-south-1.nhost.run:5432/ywwvkivogfhgkwnzprie'
+    );
+    assert.equal(env.nhost.adminSecretConfigured, true);
+    assert.equal(env.nhost.jwtSecretConfigured, true);
+    assert.equal(env.nhost.jwtIssuer, 'hasura-auth');
+
+    const migrationReport = validatePhaseF2Migrations();
+    assert.equal(migrationReport.valid, true);
+    assert.equal(migrationReport.nhostStorageBucketCompatible, true);
+    assert.equal(migrationReport.providerNeutralAuthUserResolverPresent, true);
+  });
+
+  it('2. Enforces Nhost PostgreSQL transactional session claims and strict tenant isolation across two organisations', async () => {
+    const sharedPool = new StatefulMockPostgresPool();
+    const orgACtx: RequestIsolationContext = {
+      orgId: 'ORG-NHOST-MUMBAI-A',
+      environmentScope: 'operational',
+      actorIdentity: 'Aarav Kulkarni (Mumbai Buyer)',
+      actorRole: 'category_buyer',
+      identityResolutionMode: 'trusted_server_session',
+      simulationNotice: 'Verified Nhost session',
+      authUserId: 'nhost-user-mumbai-a',
+    };
+    const orgBCtx: RequestIsolationContext = {
+      orgId: 'ORG-NHOST-BENGALURU-B',
+      environmentScope: 'operational',
+      actorIdentity: 'Deepika Rao (Bengaluru Buyer)',
+      actorRole: 'category_buyer',
+      identityResolutionMode: 'trusted_server_session',
+      simulationNotice: 'Verified Nhost session',
+      authUserId: 'nhost-user-bengaluru-b',
+    };
+
+    // Verify executeTenantScopedTransaction sets Hasura JWT claims and procureiq.auth_user_id
+    await executeTenantScopedTransaction(
+      sharedPool,
+      orgACtx,
+      { appRole: 'procureiq_app' },
+      async (client) => {
+        await client.query('SELECT 1 AS ok');
+        const lastCmd = sharedPool.commandLog[sharedPool.commandLog.length - 1];
+        assert.ok(lastCmd);
+        assert.ok(lastCmd.sessionVars['request.jwt.claims']);
+        const parsedClaims = JSON.parse(
+          lastCmd.sessionVars['request.jwt.claims']
+        ) as {
+          sub: string;
+          'https://hasura.io/jwt/claims': {
+            'x-hasura-user-id': string;
+            'x-hasura-org-id': string;
+          };
+        };
+        assert.equal(
+          parsedClaims['https://hasura.io/jwt/claims']['x-hasura-org-id'],
+          'ORG-NHOST-MUMBAI-A'
+        );
+        assert.ok(lastCmd.sessionVars['procureiq.auth_user_id']);
+      }
+    );
+
+    const env = loadAndValidateEnv({
+      NODE_ENV: 'test',
+      DATABASE_PROVIDER: 'nhost',
+      NHOST_SUBDOMAIN: 'ywwvkivogfhgkwnzprie',
+      NHOST_REGION: 'ap-south-1',
+      NHOST_POSTGRES_URL:
+        'postgresql://postgres:secret@ywwvkivogfhgkwnzprie.db.ap-south-1.nhost.run:5432/ywwvkivogfhgkwnzprie',
+    });
+    const apiInstance = createApiApp({
+      env,
+      pgPool: sharedPool,
+    });
+    const srv = http.createServer(apiInstance.app);
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const port = (srv.address() as AddressInfo).port;
+
+    try {
+      // Create RFx in Org A
+      const createOrgARes = await fetch(`http://127.0.0.1:${port}/api/rfx`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-procureiq-org-id': orgACtx.orgId,
+          'x-procureiq-env': 'operational',
+          'x-procureiq-role': 'category_buyer',
+          'x-procureiq-actor': orgACtx.actorIdentity,
+        },
+        body: JSON.stringify({
+          code: 'NHOST-MUM-001',
+          title: 'Mumbai Corrugated Cartons RFx',
+          lineItems: [
+            {
+              id: 'MUM-ITEM-1',
+              code: 'SKU-MUM-1',
+              description: 'Heavy Duty 7-Ply Export Box',
+              category: 'Packaging',
+              quantity: 500,
+              standardUom: 'Box',
+              baselineUnitPriceInr: 120,
+            },
+          ],
+        }),
+      });
+      assert.equal(createOrgARes.status, 201);
+      const createdOrgA = (await createOrgARes.json()) as { rfx: { id: string } };
+      const orgARfxId = createdOrgA.rfx.id;
+
+      // Org B listing RFx events must see 0 events from Org A
+      const listOrgBRes = await fetch(`http://127.0.0.1:${port}/api/rfx`, {
+        headers: {
+          'x-procureiq-org-id': orgBCtx.orgId,
+          'x-procureiq-env': 'operational',
+          'x-procureiq-role': 'category_buyer',
+        },
+      });
+      assert.equal(listOrgBRes.status, 200);
+      const listOrgBBody = (await listOrgBRes.json()) as {
+        rfxEvents: Array<{ id: string }>;
+      };
+      assert.equal(
+        listOrgBBody.rfxEvents.some((e) => e.id === orgARfxId),
+        false
+      );
+
+      // Org B attempting direct GET on Org A's RFx ID must be rejected (403 or 404)
+      const crossReadRes = await fetch(
+        `http://127.0.0.1:${port}/api/rfx/${orgARfxId}`,
+        {
+          headers: {
+            'x-procureiq-org-id': orgBCtx.orgId,
+            'x-procureiq-env': 'operational',
+            'x-procureiq-role': 'category_buyer',
+          },
+        }
+      );
+      assert.ok(crossReadRes.status === 403 || crossReadRes.status === 404);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await apiInstance.close();
+    }
+  });
+
+  it('3. Verifies Nhost Auth JWTs (https://hasura.io/jwt/claims, HS256/RS256/ES256, key rotation, admin role block, and database-backed membership RBAC)', async () => {
+    const nhostSecret = 'nhost-mumbai-jwt-secret-key-2026-ap-south-1';
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // 3a: Valid Nhost JWT with https://hasura.io/jwt/claims
+    const validNhostToken = signHs256JwtToken(
+      {
+        sub: 'f47ac10b-58cc-4372-a567-0e02b2c3d479',
+        iss: 'hasura-auth',
+        exp: nowSec + 3600,
+        'https://hasura.io/jwt/claims': {
+          'x-hasura-user-id': 'f47ac10b-58cc-4372-a567-0e02b2c3d479',
+          'x-hasura-default-role': 'user',
+          'x-hasura-allowed-roles': ['user', 'me', 'procurement_head'],
+          'x-hasura-org-id': 'ORG-NHOST-AUTH',
+          'x-hasura-procureiq-role': 'procurement_head',
+        },
+      },
+      nhostSecret
+    );
+    const verifiedClaims = verifyNhostJwtToken(validNhostToken, {
+      jwtSecret: nhostSecret,
+      expectedIssuer: 'hasura-auth',
+    });
+    assert.equal(verifiedClaims.sub, 'f47ac10b-58cc-4372-a567-0e02b2c3d479');
+
+    // 3b: Mismatched sub vs x-hasura-user-id -> 401 INVALID_JWT_CLAIMS
+    const mismatchedSubToken = signHs256JwtToken(
+      {
+        sub: 'user-id-alpha',
+        iss: 'hasura-auth',
+        exp: nowSec + 3600,
+        'https://hasura.io/jwt/claims': {
+          'x-hasura-user-id': 'user-id-beta',
+          'x-hasura-default-role': 'user',
+        },
+      },
+      nhostSecret
+    );
+    assert.throws(
+      () => verifyNhostJwtToken(mismatchedSubToken, { jwtSecret: nhostSecret }),
+      (err: unknown) =>
+        Boolean(
+          err &&
+            typeof err === 'object' &&
+            'code' in err &&
+            (err as { code: string }).code === 'INVALID_JWT_CLAIMS'
+        )
+    );
+
+    // 3c: End-to-end API request with Nhost JWT + database-backed membership verification
+    const sharedPool = new StatefulMockPostgresPool();
+    const env = loadAndValidateEnv({
+      NODE_ENV: 'production',
+      DATABASE_PROVIDER: 'nhost',
+      NHOST_SUBDOMAIN: 'ywwvkivogfhgkwnzprie',
+      NHOST_REGION: 'ap-south-1',
+      NHOST_POSTGRES_URL:
+        'postgresql://postgres:secret@ywwvkivogfhgkwnzprie.db.ap-south-1.nhost.run:5432/ywwvkivogfhgkwnzprie',
+      NHOST_STORAGE_URL:
+        'https://ywwvkivogfhgkwnzprie.storage.ap-south-1.nhost.run/v1',
+      NHOST_ADMIN_SECRET: 'nhost-admin-secret-for-auth-test',
+      NHOST_JWT_SECRET: JSON.stringify({
+        type: 'HS256',
+        key: nhostSecret,
+        issuer: 'hasura-auth',
+      }),
+    });
+
+    const apiInstance = createApiApp({
+      env,
+      pgPool: sharedPool,
+    });
+
+    // Provision a user in ORG-NHOST-AUTH with finance_controller role in PostgreSQL
+    await apiInstance.f2Repositories.organisations.provisionUserMembership({
+      authSubject: 'f47ac10b-58cc-4372-a567-0e02b2c3d479',
+      orgId: 'ORG-NHOST-AUTH',
+      role: 'finance_controller',
+      email: 'meera.iyer@mymarkprocureiq.in',
+      fullName: 'Meera Iyer (Nhost Finance Controller)',
+      isActive: true,
+      isPrimaryOrg: true,
+    });
+
+    const srv = http.createServer(apiInstance.app);
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const port = (srv.address() as AddressInfo).port;
+
+    try {
+      // Standard Nhost user token (x-hasura-default-role: 'user', no custom org claim in token)
+      // resolves orgId and role directly from public.organisation_memberships
+      const standardNhostUserToken = signHs256JwtToken(
+        {
+          sub: 'f47ac10b-58cc-4372-a567-0e02b2c3d479',
+          iss: 'hasura-auth',
+          exp: nowSec + 3600,
+          'https://hasura.io/jwt/claims': {
+            'x-hasura-user-id': 'f47ac10b-58cc-4372-a567-0e02b2c3d479',
+            'x-hasura-default-role': 'user',
+            'x-hasura-allowed-roles': ['user', 'me'],
+          },
+        },
+        nhostSecret
+      );
+
+      const ctxRes = await fetch(`http://127.0.0.1:${port}/api/context`, {
+        headers: { Authorization: `Bearer ${standardNhostUserToken}` },
+      });
+      assert.equal(ctxRes.status, 200);
+      const ctxBody = (await ctxRes.json()) as {
+        organisation: { id: string };
+        currentUser: {
+          actorIdentity: string;
+          role: string;
+          membershipVerifiedFromDatabase: boolean;
+        };
+      };
+      assert.equal(ctxBody.organisation.id, 'ORG-NHOST-AUTH');
+      assert.equal(ctxBody.currentUser.role, 'finance_controller');
+      assert.equal(
+        ctxBody.currentUser.actorIdentity,
+        'Meera Iyer (Nhost Finance Controller)'
+      );
+      assert.equal(ctxBody.currentUser.membershipVerifiedFromDatabase, true);
+
+      // Nhost admin role token must be blocked on client routes -> 403 SERVICE_ROLE_TOKEN_FORBIDDEN
+      const nhostAdminToken = signHs256JwtToken(
+        {
+          sub: 'f47ac10b-58cc-4372-a567-0e02b2c3d479',
+          iss: 'hasura-auth',
+          exp: nowSec + 3600,
+          'https://hasura.io/jwt/claims': {
+            'x-hasura-user-id': 'f47ac10b-58cc-4372-a567-0e02b2c3d479',
+            'x-hasura-default-role': 'admin',
+            'x-hasura-allowed-roles': ['user', 'admin'],
+          },
+        },
+        nhostSecret
+      );
+      const adminRes = await fetch(`http://127.0.0.1:${port}/api/context`, {
+        headers: { Authorization: `Bearer ${nhostAdminToken}` },
+      });
+      assert.equal(adminRes.status, 403);
+      const adminErr = (await adminRes.json()) as { error: { code: string } };
+      assert.equal(adminErr.error.code, 'SERVICE_ROLE_TOKEN_FORBIDDEN');
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await apiInstance.close();
+    }
+  });
+
+  it('4. Enforces NhostPrivateBinaryObjectStore private upload/download, SHA-256 verification, 25 MB limit, immutable versions, cross-org denial, secret redaction, and transactional rollback', async () => {
+    const nhostStorageUrl =
+      'https://ywwvkivogfhgkwnzprie.storage.ap-south-1.nhost.run/v1';
+    const secretAdminKey = 'nhost-super-secret-admin-key-999-DO-NOT-LEAK';
+
+    const storedFiles = new Map<
+      string,
+      { bucketId: string; name: string; bytes: Uint8Array; adminHeader: string }
+    >();
+
+    const mockNhostStorageFetch: typeof fetch = async (input, init) => {
+      const urlStr = typeof input === 'string' ? input : input.toString();
+      const method = init?.method || 'GET';
+      const headers = new Headers(init?.headers);
+      const adminHeader = headers.get('x-hasura-admin-secret') || '';
+
+      // Ensure public URLs are never called
+      assert.equal(urlStr.includes('/public/'), false);
+
+      if (method === 'POST' && urlStr === `${nhostStorageUrl}/files`) {
+        const form = init?.body as FormData;
+        assert.ok(form instanceof FormData);
+        const bucketId = String(form.get('bucket-id') || '');
+        const metadataRaw = String(form.get('metadata[]') || '{}');
+        const parsedMeta = JSON.parse(metadataRaw) as {
+          id: string;
+          name: string;
+        };
+        const fileBlob = form.get('file[]') as Blob;
+        const buf = new Uint8Array(await fileBlob.arrayBuffer());
+
+        if (storedFiles.has(parsedMeta.id)) {
+          return new Response(
+            JSON.stringify({
+              error: { message: 'duplicate key value violates unique constraint "files_pkey"' },
+            }),
+            { status: 409 }
+          );
+        }
+
+        storedFiles.set(parsedMeta.id, {
+          bucketId,
+          name: parsedMeta.name,
+          bytes: buf,
+          adminHeader,
+        });
+        return new Response(
+          JSON.stringify({
+            ProcessedFiles: [{ id: parsedMeta.id, bucketId, name: parsedMeta.name }],
+          }),
+          { status: 201 }
+        );
+      }
+
+      if (method === 'GET' && urlStr.startsWith(`${nhostStorageUrl}/files/`)) {
+        const fileId = decodeURIComponent(
+          urlStr.slice(`${nhostStorageUrl}/files/`.length)
+        );
+        const record = storedFiles.get(fileId);
+        if (!record) {
+          return new Response(JSON.stringify({ error: 'Not Found' }), {
+            status: 404,
+          });
+        }
+        return new Response(Buffer.from(record.bytes), { status: 200 });
+      }
+
+      return new Response('Unhandled route', { status: 500 });
+    };
+
+    const nhostStore = new NhostPrivateBinaryObjectStore({
+      storageUrl: nhostStorageUrl,
+      adminSecret: secretAdminKey,
+      fetchImpl: mockNhostStorageFetch,
+    });
+
+    const orgACtx: RequestIsolationContext = {
+      orgId: 'ORG-NHOST-VAULT-A',
+      environmentScope: 'operational',
+      actorIdentity: 'Vault Buyer A',
+      actorRole: 'category_buyer',
+      identityResolutionMode: 'trusted_server_session',
+      simulationNotice: 'Verified Nhost session',
+    };
+    const orgBCtx: RequestIsolationContext = {
+      ...orgACtx,
+      orgId: 'ORG-NHOST-VAULT-B',
+    };
+
+    const objectKey =
+      'supplier-documents-vault/ORG-NHOST-VAULT-A/RFX-NH-100/V-NH-1/v1_Quote.csv';
+    const rawBytes = new TextEncoder().encode(
+      'sku_code,unit_price_inr\nSKU-NH-001,64.50\n'
+    );
+    const validSha256 = sha256Hex(Buffer.from(rawBytes).toString('hex'));
+
+    // 4a: Upload succeeds and sends x-hasura-admin-secret + deterministic UUID
+    await nhostStore.putObject(orgACtx, objectKey, rawBytes, validSha256);
+    const expectedFileId = deriveDeterministicNhostFileId(objectKey);
+    assert.equal(storedFiles.has(expectedFileId), true);
+    assert.equal(
+      storedFiles.get(expectedFileId)?.bucketId,
+      'supplier-documents-vault'
+    );
+    assert.equal(
+      storedFiles.get(expectedFileId)?.adminHeader,
+      secretAdminKey
+    );
+
+    // 4b: Download verifies SHA-256 and returns exact bytes
+    const downloaded = await nhostStore.getObject(
+      orgACtx,
+      objectKey,
+      validSha256
+    );
+    assert.ok(downloaded);
+    assert.equal(
+      new TextDecoder().decode(downloaded),
+      'sku_code,unit_price_inr\nSKU-NH-001,64.50\n'
+    );
+
+    // 4c: Immutable version enforcement -> re-uploading same version key throws 403 DOCUMENT_VERSION_IMMUTABLE
+    await assert.rejects(
+      () => nhostStore.putObject(orgACtx, objectKey, rawBytes, validSha256),
+      (err: unknown) =>
+        Boolean(
+          err &&
+            typeof err === 'object' &&
+            'code' in err &&
+            (err as { code: string }).code === 'DOCUMENT_VERSION_IMMUTABLE'
+        )
+    );
+
+    // 4d: Cross-organisation access denial -> Org B cannot read Org A's object key
+    await assert.rejects(
+      () => nhostStore.getObject(orgBCtx, objectKey, validSha256),
+      (err: unknown) =>
+        Boolean(
+          err &&
+            typeof err === 'object' &&
+            'code' in err &&
+            (err as { code: string }).code === 'CROSS_ORGANISATION_ACCESS_DENIED'
+        )
+    );
+
+    // 4e: Secret redaction when Nhost Storage returns an error containing the admin secret
+    const failingStore = new NhostPrivateBinaryObjectStore({
+      storageUrl: nhostStorageUrl,
+      adminSecret: secretAdminKey,
+      fetchImpl: async () =>
+        new Response(`Storage failure with secret ${secretAdminKey}`, {
+          status: 502,
+        }),
+    });
+    await assert.rejects(
+      () =>
+        failingStore.putObject(
+          orgACtx,
+          'supplier-documents-vault/ORG-NHOST-VAULT-A/RFX-NH-100/V-NH-1/v2_Quote.csv',
+          rawBytes,
+          validSha256
+        ),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.equal(msg.includes(secretAdminKey), false);
+        assert.equal(msg.includes('[REDACTED_NHOST_ADMIN_SECRET]'), true);
+        return true;
+      }
+    );
+  });
+
+  it('5. Exposes truthful 6-subsystem healthChecks telemetry in /api/health for Nhost provider', async () => {
+    const nhostEnv = loadAndValidateEnv({
+      NODE_ENV: 'production',
+      DATABASE_PROVIDER: 'nhost',
+      POSTGRES_APP_ROLE: 'procureiq_app',
+      NHOST_SUBDOMAIN: 'ywwvkivogfhgkwnzprie',
+      NHOST_REGION: 'ap-south-1',
+      NHOST_POSTGRES_URL:
+        'postgresql://postgres:secret@ywwvkivogfhgkwnzprie.db.ap-south-1.nhost.run:5432/ywwvkivogfhgkwnzprie',
+      NHOST_ADMIN_SECRET: 'nhost-admin-secret-health-check',
+      NHOST_JWT_SECRET: 'nhost-jwt-secret-health-check',
+    });
+
+    const fullPool = new StatefulMockPostgresPool({
+      deployedTables: REQUIRED_PHASE_F2_TABLES,
+    });
+    const apiInstance = createApiApp({
+      env: nhostEnv,
+      pgPool: fullPool,
+    });
+    const srv = http.createServer(apiInstance.app);
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const port = (srv.address() as AddressInfo).port;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/health`);
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as SafeHealthResponse;
+
+      assert.equal(body.persistence.provider, 'nhost');
+      assert.equal(body.persistence.status, 'CONNECTED');
+      assert.equal(
+        body.persistence.activeObjectStoreImplementation,
+        'NhostPrivateBinaryObjectStore'
+      );
+
+      // Verify all 6 required subsystems in healthChecks
+      assert.equal(body.healthChecks.postgresConnectivity.status, 'VERIFIED');
+      assert.equal(body.healthChecks.postgresConnectivity.provider, 'nhost');
+      assert.equal(
+        body.healthChecks.migrationSchemaVerification.status,
+        'VERIFIED'
+      );
+      assert.equal(
+        body.healthChecks.migrationSchemaVerification.verifiedTablesCount,
+        26
+      );
+      assert.equal(
+        body.healthChecks.transactionalReadWriteVerification.status,
+        'VERIFIED'
+      );
+      assert.equal(
+        body.healthChecks.authenticationConfiguration.status,
+        'CONFIGURED'
+      );
+      assert.equal(
+        body.healthChecks.authenticationConfiguration.provider,
+        'nhost'
+      );
+      assert.equal(
+        body.healthChecks.privateDocumentStorage.status,
+        'PERSISTENT_PRIVATE_VAULT'
+      );
+      assert.equal(
+        body.healthChecks.privateDocumentStorage.implementation,
+        'NhostPrivateBinaryObjectStore'
+      );
+      assert.equal(
+        body.healthChecks.activeRepositoryImplementation.status,
+        'PERSISTENT_POSTGRES'
+      );
+      assert.equal(
+        body.healthChecks.activeRepositoryImplementation.implementation,
+        'PostgresPhaseF2RepositoryRegistry'
+      );
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await apiInstance.close();
+    }
+  });
+
+  it(
+    '6. [OPT-IN LIVE NHOST] Verifies live Nhost PostgreSQL & Storage connectivity against ywwvkivogfhgkwnzprie (ap-south-1) when LIVE_NHOST_POSTGRES_URL is supplied',
+    {
+      skip: !process.env.LIVE_NHOST_POSTGRES_URL
+        ? 'LIVE_NHOST_POSTGRES_URL is not set in this container; skipping live Nhost network test (do not claim live pass without live credentials).'
+        : false,
+    },
+    async () => {
+      const livePool = createNodePgPool(process.env.LIVE_NHOST_POSTGRES_URL!);
+      try {
+        const res = await livePool.query<{ ok: number }>('SELECT 1 AS ok');
+        assert.equal(Number(res.rows[0]?.ok), 1);
+      } finally {
+        await livePool.end?.();
+      }
+    }
+  );
+});
+

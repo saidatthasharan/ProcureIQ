@@ -108,6 +108,10 @@ export function createApiApp(options: CreateAppOptions = {}): {
   app.use(
     createIsolationMiddleware(undefined, {
       nodeEnv: env.nodeEnv,
+      jwtSecret: env.nhost.jwtSecret ?? undefined,
+      jwtPublicKeyPem: env.nhost.jwtPublicKeyPem ?? undefined,
+      expectedIssuer: env.nhost.jwtIssuer ?? undefined,
+      expectedAudience: env.nhost.jwtAudience ?? undefined,
       organisationsRepository: f2Repositories.organisations,
     })
   );

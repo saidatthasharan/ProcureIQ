@@ -27,6 +27,7 @@ import { ApiError } from '../middleware/errorHandler.ts';
 import {
   createPostgresPhaseF2RepositoryRegistry,
   IPrivateBinaryObjectStore,
+  NhostPrivateBinaryObjectStore,
   SupabasePrivateBinaryObjectStore,
 } from './postgresPhaseF2Repositories.ts';
 
@@ -982,12 +983,24 @@ export function createPhaseF2RepositoryRegistry(
 
   const resolvedObjectStore: IPrivateBinaryObjectStore | undefined =
     options.objectStore ??
-    (options.env?.supabase.url && options.env?.supabase.serviceRoleKey
-      ? new SupabasePrivateBinaryObjectStore({
-          supabaseUrl: options.env.supabase.url,
-          serviceRoleKey: options.env.supabase.serviceRoleKey,
+    (options.env?.databaseProvider === 'nhost' &&
+    options.env?.nhost.storageUrl &&
+    options.env?.nhost.adminSecret
+      ? new NhostPrivateBinaryObjectStore({
+          storageUrl: options.env.nhost.storageUrl,
+          adminSecret: options.env.nhost.adminSecret,
         })
-      : undefined);
+      : options.env?.supabase.url && options.env?.supabase.serviceRoleKey
+        ? new SupabasePrivateBinaryObjectStore({
+            supabaseUrl: options.env.supabase.url,
+            serviceRoleKey: options.env.supabase.serviceRoleKey,
+          })
+        : options.env?.nhost.storageUrl && options.env?.nhost.adminSecret
+          ? new NhostPrivateBinaryObjectStore({
+              storageUrl: options.env.nhost.storageUrl,
+              adminSecret: options.env.nhost.adminSecret,
+            })
+          : undefined);
 
   if (options.pgPool) {
     return createPostgresPhaseF2RepositoryRegistry(options.pgPool, {
@@ -1021,7 +1034,7 @@ export function createPhaseF2RepositoryRegistry(
     throw new ApiError(
       503,
       'PRODUCTION_IN_MEMORY_FALLBACK_FORBIDDEN',
-      'Production runtime cannot fall back to ephemeral in-memory repositories. Configure a valid Supabase PostgreSQL DATABASE_URL.'
+      'Production runtime cannot fall back to ephemeral in-memory repositories. Configure a valid Nhost or Supabase PostgreSQL DATABASE_URL.'
     );
   }
 

@@ -44,6 +44,7 @@ const MAX_VAULT_OBJECT_BYTES = 26_214_400; // 25 MB
 
 export interface IPrivateBinaryObjectStore {
   readonly implementationName:
+    | 'NhostPrivateBinaryObjectStore'
     | 'SupabasePrivateBinaryObjectStore'
     | 'InMemoryPrivateBinaryObjectStore';
   putObject(
@@ -367,6 +368,277 @@ export class SupabasePrivateBinaryObjectStore implements IPrivateBinaryObjectSto
         500,
         'DOCUMENT_INTEGRITY_VERIFICATION_FAILED',
         `Downloaded object "${validatedPath.canonicalObjectKey}" from private bucket "${this.bucketName}" failed SHA-256 verification against PostgreSQL version ledger.`
+      );
+    }
+
+    return downloadedBytes;
+  }
+}
+
+export interface NhostPrivateBinaryObjectStoreOptions {
+  storageUrl: string;
+  adminSecret: string;
+  bucketName?: typeof PRIVATE_SUPPLIER_DOCUMENTS_BUCKET;
+  fetchImpl?: typeof fetch;
+}
+
+/**
+ * Derives a deterministic RFC-4122 UUIDv5-style identifier from a canonical
+ * supplier document vault object key (`supplier-documents-vault/{org_id}/{rfx_id}/{supplier_id}/v{n}_{filename}`).
+ *
+ * Because Nhost Storage (`hasura-storage`) indexes files in `storage.files` by UUID `id`,
+ * deriving a deterministic UUID from the immutable canonical object key guarantees:
+ * 1. Stateless 1:1 resolution between PostgreSQL `storage_object_key` and Nhost Storage `fileId`.
+ * 2. Database-level primary key rejection (`409 Conflict` / duplicate key) if any caller attempts
+ *    to overwrite an existing immutable document version key.
+ */
+export function deriveDeterministicNhostFileId(canonicalObjectKey: string): string {
+  const hashHex = sha256Hex(`procureiq:nhost-storage-file:${canonicalObjectKey}`);
+  const timeLow = hashHex.slice(0, 8);
+  const timeMid = hashHex.slice(8, 12);
+  const timeHiAndVersion = `5${hashHex.slice(13, 16)}`;
+  const variantNibble = ((parseInt(hashHex.slice(16, 17), 16) & 0x3) | 0x8).toString(16);
+  const clockSeq = `${variantNibble}${hashHex.slice(17, 20)}`;
+  const node = hashHex.slice(20, 32);
+  return `${timeLow}-${timeMid}-${timeHiAndVersion}-${clockSeq}-${node}`;
+}
+
+/**
+ * Production Private Nhost Storage Adapter for `IPrivateBinaryObjectStore`.
+ *
+ * Uses the officially supported Nhost Storage REST API (`hasura-storage` `/v1/files`):
+ * - Upload: `POST ${storageUrl}/files` (`multipart/form-data` with `bucket-id`, `metadata[]`, `file[]`)
+ * - Download: `GET ${storageUrl}/files/${fileId}`
+ *
+ * Security & Integrity Guarantees:
+ * 1. Uses dedicated private bucket `supplier-documents-vault` (`storage.buckets`).
+ * 2. Never exposes or constructs public or presigned URLs; all access is authenticated backend-only.
+ * 3. Keeps `adminSecret` strictly server-side in a private `#adminSecret` field and redacts it from all errors.
+ * 4. Enforces organisation-scoped object paths (`{org_id}/{rfx_id}/{supplier_id}/v{n}_{filename}`)
+ *    on both upload (`putObject`) and download (`getObject`).
+ * 5. Enforces immutable document versions via deterministic file UUIDs (rejects duplicate uploads with `403 DOCUMENT_VERSION_IMMUTABLE`).
+ * 6. Enforces 25 MB maximum file size (`413 DOCUMENT_FILE_TOO_LARGE`) and SHA-256 verification before upload and after download.
+ */
+export class NhostPrivateBinaryObjectStore implements IPrivateBinaryObjectStore {
+  public readonly implementationName = 'NhostPrivateBinaryObjectStore' as const;
+  private readonly storageUrl: string;
+  readonly #adminSecret: string;
+  private readonly bucketName: typeof PRIVATE_SUPPLIER_DOCUMENTS_BUCKET;
+  private readonly fetchFn: typeof fetch;
+
+  constructor(options: NhostPrivateBinaryObjectStoreOptions) {
+    const trimmedUrl = String(options.storageUrl || '').trim().replace(/\/+$/, '');
+    const trimmedSecret = String(options.adminSecret || '').trim();
+    if (!trimmedUrl || !/^https?:\/\//i.test(trimmedUrl)) {
+      throw new ApiError(
+        500,
+        'NHOST_STORAGE_URL_INVALID',
+        'NhostPrivateBinaryObjectStore requires a valid HTTP/HTTPS NHOST_STORAGE_URL.'
+      );
+    }
+    if (!trimmedSecret) {
+      throw new ApiError(
+        500,
+        'NHOST_ADMIN_SECRET_MISSING',
+        'NhostPrivateBinaryObjectStore requires a server-side NHOST_ADMIN_SECRET.'
+      );
+    }
+    this.storageUrl = trimmedUrl;
+    this.#adminSecret = trimmedSecret;
+    this.bucketName = options.bucketName ?? PRIVATE_SUPPLIER_DOCUMENTS_BUCKET;
+    this.fetchFn = options.fetchImpl ?? fetch;
+  }
+
+  public getBucketName(): typeof PRIVATE_SUPPLIER_DOCUMENTS_BUCKET {
+    return this.bucketName;
+  }
+
+  public getStorageUrl(): string {
+    return this.storageUrl;
+  }
+
+  private redactErrorText(raw: string): string {
+    if (!raw) return 'Unknown storage error';
+    return raw
+      .split(this.#adminSecret)
+      .join('[REDACTED_NHOST_ADMIN_SECRET]')
+      .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]');
+  }
+
+  public async putObject(
+    ctx: RequestIsolationContext,
+    storageObjectKey: string,
+    bytes: Uint8Array,
+    expectedSha256: string
+  ): Promise<void> {
+    if (bytes.byteLength === 0) {
+      throw new ApiError(
+        400,
+        'EMPTY_DOCUMENT_PAYLOAD',
+        'Cannot upload an empty 0-byte document to private Nhost Storage.'
+      );
+    }
+    if (bytes.byteLength > MAX_VAULT_OBJECT_BYTES) {
+      throw new ApiError(
+        413,
+        'DOCUMENT_FILE_TOO_LARGE',
+        `Document payload (${bytes.byteLength} bytes) exceeds 25 MB vault limit.`
+      );
+    }
+
+    const actualSha256 = sha256Hex(Buffer.from(bytes).toString('hex'));
+    if (actualSha256 !== expectedSha256) {
+      throw new ApiError(
+        422,
+        'DOCUMENT_HASH_MISMATCH',
+        `Document SHA-256 integrity check failed prior to Nhost Storage upload (expected ${expectedSha256}, actual ${actualSha256}).`
+      );
+    }
+
+    const validatedPath = validateOrganisationScopedObjectPath(
+      ctx.orgId,
+      storageObjectKey
+    );
+    const fileId = deriveDeterministicNhostFileId(validatedPath.canonicalObjectKey);
+    const targetUrl = `${this.storageUrl}/files`;
+
+    const formData = new FormData();
+    formData.append('bucket-id', this.bucketName);
+    formData.append(
+      'metadata[]',
+      JSON.stringify({
+        id: fileId,
+        name: validatedPath.bucketRelativePath,
+        metadata: {
+          orgId: ctx.orgId,
+          rfxId: validatedPath.rfxIdSegment,
+          supplierId: validatedPath.supplierIdSegment,
+          sha256: expectedSha256,
+          immutableVersion: true,
+        },
+      })
+    );
+    const blob = new Blob([Buffer.from(bytes)], {
+      type: 'application/octet-stream',
+    });
+    formData.append('file[]', blob, validatedPath.bucketRelativePath);
+
+    let response: Response;
+    try {
+      response = await this.fetchFn(targetUrl, {
+        method: 'POST',
+        headers: {
+          'x-hasura-admin-secret': this.#adminSecret,
+          'x-procureiq-org-id': ctx.orgId,
+          'x-procureiq-sha256': expectedSha256,
+        },
+        body: formData,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new ApiError(
+        503,
+        'DOCUMENT_STORAGE_WRITE_FAILED',
+        `Private Nhost Storage upload failed (${this.redactErrorText(msg)}).`
+      );
+    }
+
+    if (response.status === 409) {
+      throw new ApiError(
+        403,
+        'DOCUMENT_VERSION_IMMUTABLE',
+        `Immutable document version object "${validatedPath.canonicalObjectKey}" already exists in private Nhost bucket "${this.bucketName}" and cannot be overwritten.`
+      );
+    }
+
+    if (!response.ok) {
+      let errSnippet = '';
+      try {
+        errSnippet = (await response.text()).slice(0, 200);
+      } catch {
+        errSnippet = `HTTP ${response.status}`;
+      }
+      if (
+        (response.status === 400 || response.status === 500) &&
+        /duplicate key|unique constraint|already exists|files_pkey/i.test(errSnippet)
+      ) {
+        throw new ApiError(
+          403,
+          'DOCUMENT_VERSION_IMMUTABLE',
+          `Immutable document version object "${validatedPath.canonicalObjectKey}" already exists in private Nhost bucket "${this.bucketName}" and cannot be overwritten.`
+        );
+      }
+      throw new ApiError(
+        503,
+        'DOCUMENT_STORAGE_WRITE_FAILED',
+        `Private Nhost Storage rejected upload with HTTP ${response.status} (${this.redactErrorText(
+          errSnippet
+        )}).`
+      );
+    }
+  }
+
+  public async getObject(
+    ctx: RequestIsolationContext,
+    storageObjectKey: string,
+    expectedSha256: string
+  ): Promise<Uint8Array | null> {
+    const validatedPath = validateOrganisationScopedObjectPath(
+      ctx.orgId,
+      storageObjectKey
+    );
+    const fileId = deriveDeterministicNhostFileId(validatedPath.canonicalObjectKey);
+    const targetUrl = `${this.storageUrl}/files/${encodeURIComponent(fileId)}`;
+
+    let response: Response;
+    try {
+      response = await this.fetchFn(targetUrl, {
+        method: 'GET',
+        headers: {
+          'x-hasura-admin-secret': this.#adminSecret,
+          'x-procureiq-org-id': ctx.orgId,
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new ApiError(
+        503,
+        'DOCUMENT_STORAGE_READ_FAILED',
+        `Private Nhost Storage download failed (${this.redactErrorText(msg)}).`
+      );
+    }
+
+    if (response.status === 404) {
+      return null;
+    }
+
+    if (!response.ok) {
+      let errSnippet = '';
+      try {
+        errSnippet = (await response.text()).slice(0, 200);
+      } catch {
+        errSnippet = `HTTP ${response.status}`;
+      }
+      if (response.status === 400 && /not_found|not found/i.test(errSnippet)) {
+        return null;
+      }
+      throw new ApiError(
+        503,
+        'DOCUMENT_STORAGE_READ_FAILED',
+        `Private Nhost Storage download failed with HTTP ${response.status} (${this.redactErrorText(
+          errSnippet
+        )}).`
+      );
+    }
+
+    const arrayBuf = await response.arrayBuffer();
+    const downloadedBytes = new Uint8Array(arrayBuf);
+    const actualSha256 = sha256Hex(Buffer.from(downloadedBytes).toString('hex'));
+    if (actualSha256 !== expectedSha256) {
+      throw new ApiError(
+        500,
+        'DOCUMENT_INTEGRITY_VERIFICATION_FAILED',
+        `Downloaded object "${validatedPath.canonicalObjectKey}" from private Nhost bucket "${this.bucketName}" failed SHA-256 verification against PostgreSQL version ledger.`
       );
     }
 
@@ -1800,7 +2072,7 @@ export class PostgresDocumentVaultRepository implements IDocumentVaultRepository
       throw new ApiError(
         503,
         'PRODUCTION_IN_MEMORY_STORAGE_FORBIDDEN',
-        'Production runtime cannot use InMemoryPrivateBinaryObjectStore for supplier documents. Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY for private bucket "supplier-documents-vault".'
+        'Production runtime cannot use InMemoryPrivateBinaryObjectStore for supplier documents. Configure NHOST_STORAGE_URL + NHOST_ADMIN_SECRET (or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY) for private bucket "supplier-documents-vault".'
       );
     }
     this.objectStore = resolvedStore;
@@ -1811,6 +2083,7 @@ export class PostgresDocumentVaultRepository implements IDocumentVaultRepository
   }
 
   public getActiveObjectStoreImplementation():
+    | 'NhostPrivateBinaryObjectStore'
     | 'SupabasePrivateBinaryObjectStore'
     | 'InMemoryPrivateBinaryObjectStore' {
     return this.objectStore.implementationName;
@@ -3390,6 +3663,7 @@ export class PostgresPhaseF2RepositoryRegistry
   }
 
   public getActiveObjectStoreImplementation():
+    | 'NhostPrivateBinaryObjectStore'
     | 'SupabasePrivateBinaryObjectStore'
     | 'InMemoryPrivateBinaryObjectStore' {
     return this.documentVault.getActiveObjectStoreImplementation();

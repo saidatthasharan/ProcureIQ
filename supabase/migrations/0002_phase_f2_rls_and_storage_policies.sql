@@ -18,6 +18,12 @@ BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'postgres') THEN
     GRANT procureiq_app TO postgres;
   END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'nhost_admin') THEN
+    GRANT procureiq_app TO nhost_admin;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'nhost_hasura') THEN
+    GRANT procureiq_app TO nhost_hasura;
+  END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticator') THEN
     GRANT procureiq_app TO authenticator;
   END IF;
@@ -31,16 +37,29 @@ STABLE
 SET search_path = public
 AS $$
 DECLARE
+  raw_procureiq_uid TEXT;
   raw_sub TEXT;
   raw_claims TEXT;
+  raw_hasura_user TEXT;
 BEGIN
+  raw_procureiq_uid := NULLIF(current_setting('procureiq.auth_user_id', true), '');
+  IF raw_procureiq_uid IS NOT NULL THEN
+    RETURN raw_procureiq_uid::UUID;
+  END IF;
   raw_sub := NULLIF(current_setting('request.jwt.claim.sub', true), '');
   IF raw_sub IS NOT NULL THEN
     RETURN raw_sub::UUID;
   END IF;
   raw_claims := NULLIF(current_setting('request.jwt.claims', true), '');
   IF raw_claims IS NOT NULL THEN
-    RETURN NULLIF(raw_claims::jsonb ->> 'sub', '')::UUID;
+    RETURN COALESCE(
+      NULLIF(raw_claims::jsonb ->> 'sub', ''),
+      NULLIF(raw_claims::jsonb #>> '{https://hasura.io/jwt/claims,x-hasura-user-id}', '')
+    )::UUID;
+  END IF;
+  raw_hasura_user := NULLIF(current_setting('hasura.user', true), '');
+  IF raw_hasura_user IS NOT NULL THEN
+    RETURN NULLIF(raw_hasura_user::jsonb ->> 'x-hasura-user-id', '')::UUID;
   END IF;
   RETURN NULL;
 EXCEPTION WHEN OTHERS THEN
@@ -756,12 +775,33 @@ CREATE POLICY p_audit_events_insert ON public.audit_events
 -- 4. Private Document Vault Storage Bucket & Object Isolation Policy
 --    Path convention inside bucket 'supplier-documents-vault':
 --    {org_id}/{rfx_id}/{supplier_id}/v{version}_{filename}
---    NOTE: No UPDATE or DELETE policies are created on storage.objects for
---    'supplier-documents-vault' so uploaded document versions remain immutable.
+--    Supports both Nhost Storage (storage.buckets with max_upload_file_size)
+--    and Supabase Storage (storage.buckets with public = FALSE & storage.objects RLS).
 -- ----------------------------------------------------------------------------
 DO $$
 BEGIN
-  IF EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = 'storage') THEN
+  -- Path A: Nhost PostgreSQL Storage Schema (hasura-storage: storage.buckets has max_upload_file_size)
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'storage'
+      AND table_name = 'buckets'
+      AND column_name = 'max_upload_file_size'
+  ) THEN
+    INSERT INTO storage.buckets (id, min_upload_file_size, max_upload_file_size, download_expiration)
+    VALUES ('supplier-documents-vault', 1, 26214400, 30)
+    ON CONFLICT (id) DO UPDATE
+      SET min_upload_file_size = 1,
+          max_upload_file_size = 26214400;
+
+  -- Path B: Supabase PostgreSQL Storage Schema (storage.buckets has file_size_limit & public = FALSE)
+  ELSIF EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'storage'
+      AND table_name = 'buckets'
+      AND column_name = 'file_size_limit'
+  ) THEN
     INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
     VALUES (
       'supplier-documents-vault',
@@ -783,24 +823,31 @@ BEGIN
           file_size_limit = 26214400,
           allowed_mime_types = EXCLUDED.allowed_mime_types;
 
-    DROP POLICY IF EXISTS p_storage_supplier_docs_select ON storage.objects;
-    CREATE POLICY p_storage_supplier_docs_select ON storage.objects
-      FOR SELECT USING (
-        bucket_id = 'supplier-documents-vault'
-        AND array_length(storage.foldername(name), 1) >= 3
-        AND (storage.foldername(name))[1] IN (SELECT public.current_user_org_ids())
-      );
+    IF EXISTS (
+      SELECT 1
+      FROM information_schema.tables
+      WHERE table_schema = 'storage'
+        AND table_name = 'objects'
+    ) THEN
+      DROP POLICY IF EXISTS p_storage_supplier_docs_select ON storage.objects;
+      CREATE POLICY p_storage_supplier_docs_select ON storage.objects
+        FOR SELECT USING (
+          bucket_id = 'supplier-documents-vault'
+          AND array_length(storage.foldername(name), 1) >= 3
+          AND (storage.foldername(name))[1] IN (SELECT public.current_user_org_ids())
+        );
 
-    DROP POLICY IF EXISTS p_storage_supplier_docs_insert ON storage.objects;
-    CREATE POLICY p_storage_supplier_docs_insert ON storage.objects
-      FOR INSERT WITH CHECK (
-        bucket_id = 'supplier-documents-vault'
-        AND array_length(storage.foldername(name), 1) >= 3
-        AND public.user_has_org_role(
-          (storage.foldername(name))[1],
-          ARRAY['category_buyer', 'procurement_head']::public.procurement_role[]
-        )
-      );
+      DROP POLICY IF EXISTS p_storage_supplier_docs_insert ON storage.objects;
+      CREATE POLICY p_storage_supplier_docs_insert ON storage.objects
+        FOR INSERT WITH CHECK (
+          bucket_id = 'supplier-documents-vault'
+          AND array_length(storage.foldername(name), 1) >= 3
+          AND public.user_has_org_role(
+            (storage.foldername(name))[1],
+            ARRAY['category_buyer', 'procurement_head']::public.procurement_role[]
+          )
+        );
+    END IF;
   END IF;
 END $$;
 

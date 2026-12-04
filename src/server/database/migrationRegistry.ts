@@ -31,6 +31,8 @@ export interface MigrationValidationReport {
   appendOnlyAuditTriggerPresent: boolean;
   documentVersionImmutabilityTriggerPresent: boolean;
   privateStorageBucketConfigured: boolean;
+  nhostStorageBucketCompatible: boolean;
+  providerNeutralAuthUserResolverPresent: boolean;
   storageObjectsPoliciesPresent: boolean;
   securityDefinerFunctionsHardened: boolean;
   migrations: SqlMigrationFileDescriptor[];
@@ -79,7 +81,8 @@ function extractMatches(sql: string, regex: RegExp): string[] {
 /**
  * Programmatically inspects and validates the forward-only Phase F.2 SQL migrations
  * in `/supabase/migrations` to guarantee all 13 procurement domain groups,
- * foreign keys, unique constraints, indexes, and Row Level Security policies are intact.
+ * foreign keys, unique constraints, indexes, and Row Level Security policies are intact,
+ * and verifies compatibility with both Nhost PostgreSQL and Supabase PostgreSQL.
  *
  * Explicitly reports `validationScope: 'static_sql_files_only'` and `liveDatabaseSchemaVerified: false`
  * so static file analysis is never conflated with a verified live PostgreSQL schema.
@@ -109,6 +112,8 @@ export function validatePhaseF2Migrations(
       appendOnlyAuditTriggerPresent: false,
       documentVersionImmutabilityTriggerPresent: false,
       privateStorageBucketConfigured: false,
+      nhostStorageBucketCompatible: false,
+      providerNeutralAuthUserResolverPresent: false,
       storageObjectsPoliciesPresent: false,
       securityDefinerFunctionsHardened: false,
       migrations: [],
@@ -129,6 +134,8 @@ export function validatePhaseF2Migrations(
   let appendOnlyAuditTriggerPresent = false;
   let documentVersionImmutabilityTriggerPresent = false;
   let privateStorageBucketConfigured = false;
+  let nhostStorageBucketCompatible = false;
+  let providerNeutralAuthUserResolverPresent = false;
   let storageObjectsPoliciesPresent = false;
   let securityDefinerFunctionsHardened = false;
 
@@ -170,6 +177,19 @@ export function validatePhaseF2Migrations(
     }
     if (/supplier-documents-vault/i.test(sql) && /PUBLIC\s*=\s*FALSE/i.test(sql)) {
       privateStorageBucketConfigured = true;
+    }
+    if (
+      /supplier-documents-vault/i.test(sql) &&
+      /max_upload_file_size/i.test(sql) &&
+      /nhost_hasura/i.test(sql)
+    ) {
+      nhostStorageBucketCompatible = true;
+    }
+    if (
+      /CREATE\s+OR\s+REPLACE\s+FUNCTION\s+public\.current_auth_user_id/i.test(sql) &&
+      /x-hasura-user-id/i.test(sql)
+    ) {
+      providerNeutralAuthUserResolverPresent = true;
     }
     if (
       /p_storage_supplier_docs_select/i.test(sql) &&
@@ -239,6 +259,18 @@ export function validatePhaseF2Migrations(
     );
   }
 
+  if (!nhostStorageBucketCompatible) {
+    validationErrors.push(
+      'Nhost storage.buckets (max_upload_file_size) and nhost_hasura role compatibility is missing in 0002 migration.'
+    );
+  }
+
+  if (!providerNeutralAuthUserResolverPresent) {
+    validationErrors.push(
+      'Provider-neutral public.current_auth_user_id() supporting Nhost Hasura x-hasura-user-id is missing in 0002 migration.'
+    );
+  }
+
   if (!storageObjectsPoliciesPresent) {
     validationErrors.push(
       'Private storage.objects RLS policies (p_storage_supplier_docs_select / p_storage_supplier_docs_insert) are missing.'
@@ -261,6 +293,8 @@ export function validatePhaseF2Migrations(
     appendOnlyAuditTriggerPresent,
     documentVersionImmutabilityTriggerPresent,
     privateStorageBucketConfigured,
+    nhostStorageBucketCompatible,
+    providerNeutralAuthUserResolverPresent,
     storageObjectsPoliciesPresent,
     securityDefinerFunctionsHardened,
     migrations: descriptors,

@@ -225,6 +225,11 @@ export async function executeTenantScopedTransaction<T>(
       role: 'authenticated',
       org_id: ctx.orgId,
       procureiq_role: ctx.actorRole,
+      'https://hasura.io/jwt/claims': {
+        'x-hasura-user-id': authUserId,
+        'x-hasura-default-role': ctx.actorRole,
+        'x-hasura-org-id': ctx.orgId,
+      },
     });
 
     await client.query(
@@ -234,7 +239,8 @@ export async function executeTenantScopedTransaction<T>(
          set_config('procureiq.org_id', $3, true),
          set_config('procureiq.user_role', $4, true),
          set_config('procureiq.environment_scope', $5, true),
-         set_config('procureiq.actor_identity', $6, true)`,
+         set_config('procureiq.actor_identity', $6, true),
+         set_config('procureiq.auth_user_id', $1, true)`,
       [
         authUserId,
         jwtClaimsJson,

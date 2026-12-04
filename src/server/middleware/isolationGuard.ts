@@ -7,6 +7,7 @@ import {
   RequestIsolationContext,
 } from '../../types/sandbox.ts';
 import type { IOrganisationRepository } from '../repositories/f2ProcurementRepositories.ts';
+import { parseNhostJwtSecretEnv } from '../config/env.ts';
 import { ApiError } from './errorHandler.ts';
 
 const VALID_ENV_SCOPES: EnvironmentScope[] = ['operational', 'sandbox', 'ai_lab'];
@@ -25,6 +26,15 @@ export interface JwtHeader {
   kid?: string;
 }
 
+export interface NhostHasuraJwtClaims {
+  'x-hasura-user-id'?: string;
+  'x-hasura-default-role'?: string;
+  'x-hasura-allowed-roles'?: string[];
+  'x-hasura-org-id'?: string;
+  'x-hasura-procureiq-role'?: ProcurementRole;
+  'x-hasura-procurement-role'?: ProcurementRole;
+}
+
 export interface VerifiedJwtClaims {
   sub: string;
   iss?: string;
@@ -38,6 +48,7 @@ export interface VerifiedJwtClaims {
   procureiq_role?: ProcurementRole;
   procurement_role?: ProcurementRole;
   full_name?: string;
+  'https://hasura.io/jwt/claims'?: NhostHasuraJwtClaims;
   app_metadata?: {
     org_id?: string;
     procureiq_role?: ProcurementRole;
@@ -89,7 +100,8 @@ export interface JwtVerificationOptions {
 }
 
 function parseKeyRingFromEnv(): Record<string, JwtVerificationKeyEntry> | undefined {
-  const rawJson = process.env.SUPABASE_JWT_KEYS_JSON;
+  const rawJson =
+    process.env.NHOST_JWT_KEYS_JSON || process.env.SUPABASE_JWT_KEYS_JSON;
   if (!rawJson || !rawJson.trim()) return undefined;
   try {
     const parsed = JSON.parse(rawJson) as Record<string, JwtVerificationKeyEntry>;
@@ -270,12 +282,27 @@ export function verifySupabaseJwtToken(
     );
   }
 
-  // 3. Subject (sub) check
+  // 3. Subject (sub) & Nhost Hasura x-hasura-user-id consistency check
+  const hasuraClaims = payload['https://hasura.io/jwt/claims'];
+  const hasuraUserId =
+    typeof hasuraClaims?.['x-hasura-user-id'] === 'string'
+      ? hasuraClaims['x-hasura-user-id'].trim()
+      : '';
+  if (!payload.sub && hasuraUserId) {
+    payload.sub = hasuraUserId;
+  }
   if (!payload.sub || typeof payload.sub !== 'string') {
     throw new ApiError(
       401,
       'INVALID_JWT_CLAIMS',
       'JWT payload is missing required subject (sub) claim.'
+    );
+  }
+  if (hasuraUserId && hasuraUserId !== payload.sub) {
+    throw new ApiError(
+      401,
+      'INVALID_JWT_CLAIMS',
+      `Nhost JWT x-hasura-user-id claim ("${hasuraUserId}") does not match top-level sub claim ("${payload.sub}").`
     );
   }
 
@@ -309,17 +336,22 @@ export function verifySupabaseJwtToken(
     // When aud is present on a token even without explicit options.expectedAudience,
     // reject non-authenticated audiences such as 'anon' or untrusted external audiences.
     const audList = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
-    if (!audList.includes('authenticated')) {
+    if (
+      !audList.includes('authenticated') &&
+      !audList.includes('hasura-auth')
+    ) {
       throw new ApiError(
         401,
         'INVALID_JWT_AUDIENCE',
-        `JWT audience "${audList.join(',')}" is not valid for authenticated procurement API access (expected "authenticated").`
+        `JWT audience "${audList.join(',')}" is not valid for authenticated procurement API access (expected "authenticated" or "hasura-auth").`
       );
     }
   }
 
   return payload;
 }
+
+export const verifyNhostJwtToken = verifySupabaseJwtToken;
 
 /**
  * Backward-compatible HS256 verification helper wrapping `verifySupabaseJwtToken`.
@@ -500,21 +532,41 @@ export class SupabaseJwtSessionIdentityResolver implements IdentityAndOrgResolve
   }
 
   private buildVerifierOptions(): JwtVerificationOptions {
-    const envSecret = process.env.SUPABASE_JWT_SECRET?.trim() || null;
-    const envPrevSecrets = process.env.SUPABASE_PREVIOUS_JWT_SECRETS
-      ? process.env.SUPABASE_PREVIOUS_JWT_SECRETS.split(',')
+    const parsedNhostSecret = parseNhostJwtSecretEnv(process.env.NHOST_JWT_SECRET);
+    const envSecret =
+      parsedNhostSecret.jwtSecret ||
+      process.env.SUPABASE_JWT_SECRET?.trim() ||
+      null;
+    const rawPrevSecrets = [
+      process.env.NHOST_PREVIOUS_JWT_SECRETS,
+      process.env.SUPABASE_PREVIOUS_JWT_SECRETS,
+    ]
+      .filter(Boolean)
+      .join(',');
+    const envPrevSecrets = rawPrevSecrets
+      ? rawPrevSecrets
+          .split(',')
           .map((s) => s.trim())
           .filter(Boolean)
       : [];
-    const envPubKey = process.env.SUPABASE_JWT_PUBLIC_KEY_PEM?.trim() || null;
+    const envPubKey =
+      process.env.NHOST_JWT_PUBLIC_KEY_PEM?.trim() ||
+      parsedNhostSecret.jwtPublicKeyPem ||
+      process.env.SUPABASE_JWT_PUBLIC_KEY_PEM?.trim() ||
+      null;
     const envKeysByKid = parseKeyRingFromEnv();
     const envIssuer =
+      process.env.NHOST_JWT_ISSUER?.trim() ||
+      parsedNhostSecret.jwtIssuer ||
       process.env.SUPABASE_JWT_ISSUER?.trim() ||
       (process.env.SUPABASE_URL &&
       !process.env.SUPABASE_URL.includes('YOUR_SUPABASE_URL')
         ? `${process.env.SUPABASE_URL.replace(/\/$/, '')}/auth/v1`
         : null);
-    const envAud = process.env.SUPABASE_JWT_AUDIENCE?.trim() || null;
+    const envAud =
+      process.env.NHOST_JWT_AUDIENCE?.trim() ||
+      process.env.SUPABASE_JWT_AUDIENCE?.trim() ||
+      null;
 
     const jwtSecret =
       this.explicitJwtSecret ||
@@ -532,6 +584,100 @@ export class SupabaseJwtSessionIdentityResolver implements IdentityAndOrgResolve
       expectedIssuer: this.explicitExpectedIssuer || envIssuer,
       expectedAudience: this.explicitExpectedAudience || envAud,
     };
+  }
+
+  private assertNotPrivilegedAdminOrServiceRoleToken(claims: VerifiedJwtClaims): void {
+    const hasuraClaims = claims['https://hasura.io/jwt/claims'];
+    const hasuraDefaultRole = hasuraClaims?.['x-hasura-default-role']?.trim();
+    if (
+      claims.role === 'service_role' ||
+      claims.role === 'admin' ||
+      claims.role === 'nhost_admin' ||
+      hasuraDefaultRole === 'admin' ||
+      hasuraDefaultRole === 'nhost_admin' ||
+      hasuraDefaultRole === 'service_role'
+    ) {
+      throw new ApiError(
+        403,
+        'SERVICE_ROLE_TOKEN_FORBIDDEN',
+        'Privileged service_role / Nhost admin credentials must never be used as client Bearer session tokens.'
+      );
+    }
+  }
+
+  private extractTrustedServerClaims(claims: VerifiedJwtClaims): {
+    trustedOrgId: string;
+    trustedRole: ProcurementRole | undefined;
+  } {
+    const hasuraClaims = claims['https://hasura.io/jwt/claims'];
+    const hasuraDefaultRole = hasuraClaims?.['x-hasura-default-role']?.trim();
+    const hasuraAllowedRoles = Array.isArray(
+      hasuraClaims?.['x-hasura-allowed-roles']
+    )
+      ? hasuraClaims['x-hasura-allowed-roles']
+      : undefined;
+
+    if (
+      hasuraDefaultRole &&
+      hasuraAllowedRoles &&
+      hasuraAllowedRoles.length > 0 &&
+      !hasuraAllowedRoles.includes(hasuraDefaultRole)
+    ) {
+      throw new ApiError(
+        403,
+        'ROLE_ESCALATION_FORBIDDEN',
+        `Nhost JWT x-hasura-default-role ("${hasuraDefaultRole}") is not present in x-hasura-allowed-roles.`
+      );
+    }
+
+    const hasuraExplicitProcureRole =
+      hasuraClaims?.['x-hasura-procureiq-role'] ||
+      hasuraClaims?.['x-hasura-procurement-role'] ||
+      (hasuraDefaultRole &&
+      hasuraDefaultRole !== 'user' &&
+      hasuraDefaultRole !== 'me' &&
+      hasuraDefaultRole !== 'anonymous' &&
+      hasuraDefaultRole !== 'public'
+        ? (hasuraDefaultRole as ProcurementRole)
+        : undefined);
+
+    if (
+      hasuraExplicitProcureRole &&
+      hasuraAllowedRoles &&
+      hasuraAllowedRoles.length > 0 &&
+      VALID_ROLES.includes(hasuraExplicitProcureRole) &&
+      hasuraAllowedRoles.some((r) => VALID_ROLES.includes(r as ProcurementRole)) &&
+      !hasuraAllowedRoles.includes(hasuraExplicitProcureRole)
+    ) {
+      throw new ApiError(
+        403,
+        'ROLE_ESCALATION_FORBIDDEN',
+        `Nhost JWT procurement role ("${hasuraExplicitProcureRole}") is not authorized in x-hasura-allowed-roles.`
+      );
+    }
+
+    const trustedOrgId = (
+      hasuraClaims?.['x-hasura-org-id'] ||
+      claims.app_metadata?.org_id ||
+      claims.org_id ||
+      ''
+    ).trim();
+
+    const trustedRole: ProcurementRole | undefined =
+      hasuraExplicitProcureRole ||
+      claims.app_metadata?.procureiq_role ||
+      claims.app_metadata?.procurement_role ||
+      claims.procureiq_role ||
+      claims.procurement_role ||
+      (claims.role &&
+      claims.role !== 'authenticated' &&
+      claims.role !== 'anon' &&
+      claims.role !== 'user' &&
+      claims.role !== 'me'
+        ? (claims.role as ProcurementRole)
+        : undefined);
+
+    return { trustedOrgId, trustedRole };
   }
 
   public resolveContext(req: Request): RequestIsolationContext {
@@ -575,17 +721,13 @@ export class SupabaseJwtSessionIdentityResolver implements IdentityAndOrgResolve
       const verifierOptions = this.buildVerifierOptions();
       const claims = verifySupabaseJwtToken(token, verifierOptions);
 
-      // 1. Block service_role tokens from being used on client-facing user API routes
-      if (claims.role === 'service_role') {
-        throw new ApiError(
-          403,
-          'SERVICE_ROLE_TOKEN_FORBIDDEN',
-          'Supabase service_role credentials must never be used as client Bearer session tokens.'
-        );
-      }
+      // 1. Block service_role / Nhost admin tokens from being used on client-facing user API routes
+      this.assertNotPrivilegedAdminOrServiceRoleToken(claims);
+
+      const { trustedOrgId: resolvedOrgId, trustedRole } =
+        this.extractTrustedServerClaims(claims);
 
       // 2. Reject untrusted user_metadata role or org_id escalation attempts
-      // In Supabase Auth, user_metadata is editable by the end user, whereas app_metadata is server-controlled.
       if (
         claims.user_metadata &&
         (claims.user_metadata.procureiq_role ||
@@ -593,11 +735,6 @@ export class SupabaseJwtSessionIdentityResolver implements IdentityAndOrgResolve
           claims.user_metadata.role ||
           claims.user_metadata.org_id)
       ) {
-        const trustedRole =
-          claims.app_metadata?.procureiq_role ||
-          claims.app_metadata?.procurement_role ||
-          claims.procureiq_role ||
-          claims.procurement_role;
         const userMetaRole =
           claims.user_metadata.procureiq_role ||
           claims.user_metadata.procurement_role ||
@@ -606,11 +743,10 @@ export class SupabaseJwtSessionIdentityResolver implements IdentityAndOrgResolve
           throw new ApiError(
             403,
             'ROLE_ESCALATION_FORBIDDEN',
-            `Untrusted user_metadata role claim "${String(userMetaRole)}" cannot override server-controlled app_metadata role.`
+            `Untrusted user_metadata role claim "${String(userMetaRole)}" cannot override server-controlled role.`
           );
         }
-        const trustedOrg = claims.app_metadata?.org_id || claims.org_id;
-        if (claims.user_metadata.org_id && claims.user_metadata.org_id !== trustedOrg) {
+        if (claims.user_metadata.org_id && claims.user_metadata.org_id !== resolvedOrgId) {
           throw new ApiError(
             403,
             'UNTRUSTED_USER_METADATA_CLAIM',
@@ -619,14 +755,12 @@ export class SupabaseJwtSessionIdentityResolver implements IdentityAndOrgResolve
         }
       }
 
-      // 3. Resolve organisation from trusted app_metadata or top-level server claim
-      const resolvedOrgId =
-        claims.app_metadata?.org_id || claims.org_id || '';
+      // 3. Resolve organisation from trusted Hasura / app_metadata / top-level server claim
       if (!resolvedOrgId || !/^[A-Za-z0-9_-]{3,64}$/.test(resolvedOrgId)) {
         throw new ApiError(
           403,
           'ORG_MEMBERSHIP_NOT_FOUND',
-          'Verified JWT identity does not have a valid server-assigned organisation membership claim (app_metadata.org_id).'
+          'Verified JWT identity does not have a valid server-assigned organisation membership claim (x-hasura-org-id / app_metadata.org_id).'
         );
       }
 
@@ -644,16 +778,8 @@ export class SupabaseJwtSessionIdentityResolver implements IdentityAndOrgResolve
         );
       }
 
-      // 5. Resolve procurement role from trusted app_metadata / server claim (ignoring Postgres 'authenticated' role string)
-      const trustedAppRole =
-        claims.app_metadata?.procureiq_role ||
-        claims.app_metadata?.procurement_role ||
-        claims.procureiq_role ||
-        claims.procurement_role ||
-        (claims.role && claims.role !== 'authenticated' && claims.role !== 'anon'
-          ? (claims.role as ProcurementRole)
-          : undefined) ||
-        'category_buyer';
+      // 5. Resolve procurement role from trusted Hasura / app_metadata / server claim
+      const trustedAppRole: ProcurementRole = trustedRole || 'category_buyer';
 
       if (!VALID_ROLES.includes(trustedAppRole)) {
         throw new ApiError(
@@ -709,15 +835,15 @@ export class SupabaseJwtSessionIdentityResolver implements IdentityAndOrgResolve
    * Resolves request identity context AND verifies organisation membership and role
    * against trusted database records (`public.users` + `public.organisation_memberships`).
    *
-   * CRITICAL (Phase F.3 Pre-Supabase Readiness Requirement #3):
+   * CRITICAL (Phase F.3 Nhost & Supabase Authentication Requirement):
    * - Does NOT treat a cryptographically valid JWT as sufficient proof of organisation membership.
-   * - Queries `organisationsRepository.verifyDatabaseMembership()` for `claims.sub`.
+   * - Queries `organisationsRepository.verifyDatabaseMembership()` for `claims.sub` (or `x-hasura-user-id`).
    * - Rejects deactivated users (`403 USER_ACCOUNT_INACTIVE`).
    * - Rejects unprovisioned users attempting to access an existing organisation (`403 ORG_MEMBERSHIP_NOT_FOUND`).
    * - Enforces the database membership role as authoritative and blocks any JWT claim or HTTP header
    *   attempting to escalate or override the database role (`403 ROLE_ESCALATION_FORBIDDEN`).
    * - Supports resolving `orgId` and `actorRole` purely from `public.organisation_memberships` when
-   *   a valid JWT contains only `sub` without `app_metadata.org_id`.
+   *   a valid Nhost or Supabase JWT contains only `sub` / `x-hasura-user-id` without an org claim.
    */
   public async resolveContextAsync(req: Request): Promise<RequestIsolationContext> {
     if (
@@ -741,24 +867,11 @@ export class SupabaseJwtSessionIdentityResolver implements IdentityAndOrgResolve
     const verifierOptions = this.buildVerifierOptions();
     const claims = verifySupabaseJwtToken(token, verifierOptions);
 
-    // 1. Block service_role tokens on client-facing routes
-    if (claims.role === 'service_role') {
-      throw new ApiError(
-        403,
-        'SERVICE_ROLE_TOKEN_FORBIDDEN',
-        'Supabase service_role credentials must never be used as client Bearer session tokens.'
-      );
-    }
+    // 1. Block service_role / Nhost admin tokens on client-facing routes
+    this.assertNotPrivilegedAdminOrServiceRoleToken(claims);
 
-    const jwtExplicitRole =
-      claims.app_metadata?.procureiq_role ||
-      claims.app_metadata?.procurement_role ||
-      claims.procureiq_role ||
-      claims.procurement_role ||
-      (claims.role && claims.role !== 'authenticated' && claims.role !== 'anon'
-        ? (claims.role as ProcurementRole)
-        : undefined);
-    const jwtOrgId = (claims.app_metadata?.org_id || claims.org_id || '').trim();
+    const { trustedOrgId: jwtOrgId, trustedRole: jwtExplicitRole } =
+      this.extractTrustedServerClaims(claims);
 
     // 2. Block untrusted user_metadata role or org_id claims
     if (
@@ -968,6 +1081,8 @@ export class SupabaseJwtSessionIdentityResolver implements IdentityAndOrgResolve
     };
   }
 }
+
+export class NhostJwtSessionIdentityResolver extends SupabaseJwtSessionIdentityResolver {}
 
 declare global {
   namespace Express {

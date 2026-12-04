@@ -34,12 +34,18 @@ export interface ServerEnvConfig {
     configured: boolean;
     subdomain: string | null;
     region: string | null;
+    postgresUrl: string | null;
     postgresUrlConfigured: boolean;
     authUrl: string | null;
     storageUrl: string | null;
     graphqlUrl: string | null;
+    adminSecret: string | null;
     adminSecretConfigured: boolean;
+    jwtSecret: string | null;
     jwtSecretConfigured: boolean;
+    jwtPublicKeyPem: string | null;
+    jwtIssuer: string | null;
+    jwtAudience: string | null;
   };
   supabase: {
     configured: boolean;
@@ -89,6 +95,76 @@ function isPlaceholderValue(val: string | undefined): boolean {
     'YOUR_NHOST_JWT_SECRET',
   ];
   return placeholders.includes(trimmed);
+}
+
+export interface ParsedNhostJwtSecretDescriptor {
+  jwtSecret: string | null;
+  jwtPublicKeyPem: string | null;
+  jwtIssuer: string | null;
+}
+
+/**
+ * Parses `NHOST_JWT_SECRET` which in Nhost/Hasura can be either:
+ * 1. A raw HS256 secret string (e.g. a 32+ character string), OR
+ * 2. A Hasura JWT config JSON object: `{"type":"HS256"|"RS256"|"ES256","key":"...","issuer":"..."}`
+ */
+export function parseNhostJwtSecretEnv(
+  rawJwtSecret: string | undefined,
+  rawPublicKeyPem?: string | undefined,
+  rawIssuer?: string | undefined
+): ParsedNhostJwtSecretDescriptor {
+  const explicitPubKey =
+    !isPlaceholderValue(rawPublicKeyPem) && rawPublicKeyPem
+      ? rawPublicKeyPem.trim()
+      : null;
+  const explicitIssuer =
+    !isPlaceholderValue(rawIssuer) && rawIssuer ? rawIssuer.trim() : null;
+
+  if (isPlaceholderValue(rawJwtSecret) || !rawJwtSecret) {
+    return {
+      jwtSecret: null,
+      jwtPublicKeyPem: explicitPubKey,
+      jwtIssuer: explicitIssuer,
+    };
+  }
+
+  const trimmed = rawJwtSecret.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        type?: string;
+        key?: string;
+        issuer?: string;
+      };
+      const algType = (parsed.type || 'HS256').toUpperCase();
+      const keyVal = typeof parsed.key === 'string' && parsed.key.trim() ? parsed.key.trim() : null;
+      const issVal =
+        explicitIssuer ||
+        (typeof parsed.issuer === 'string' && parsed.issuer.trim()
+          ? parsed.issuer.trim()
+          : null);
+      if (algType === 'RS256' || algType === 'ES256') {
+        return {
+          jwtSecret: null,
+          jwtPublicKeyPem: explicitPubKey || keyVal,
+          jwtIssuer: issVal,
+        };
+      }
+      return {
+        jwtSecret: keyVal,
+        jwtPublicKeyPem: explicitPubKey,
+        jwtIssuer: issVal,
+      };
+    } catch {
+      // Fall through and treat as raw secret string
+    }
+  }
+
+  return {
+    jwtSecret: trimmed,
+    jwtPublicKeyPem: explicitPubKey,
+    jwtIssuer: explicitIssuer,
+  };
 }
 
 function parsePort(rawPort: string | undefined, issues: EnvValidationIssue[]): number {
@@ -231,7 +307,7 @@ export function loadAndValidateEnv(rawEnv: NodeJS.ProcessEnv = process.env): Ser
     });
   }
 
-  // Nhost configuration (optional provider — only active when DATABASE_PROVIDER="nhost" is explicitly set)
+  // Nhost configuration (active when DATABASE_PROVIDER="nhost" is explicitly selected)
   const rawNhostSubdomain = rawEnv.NHOST_SUBDOMAIN;
   const rawNhostRegion = rawEnv.NHOST_REGION;
   const rawNhostPostgresUrl = rawEnv.NHOST_POSTGRES_URL;
@@ -240,6 +316,9 @@ export function loadAndValidateEnv(rawEnv: NodeJS.ProcessEnv = process.env): Ser
   const rawNhostGraphqlUrl = rawEnv.NHOST_GRAPHQL_URL;
   const rawNhostAdminSecret = rawEnv.NHOST_ADMIN_SECRET;
   const rawNhostJwtSecret = rawEnv.NHOST_JWT_SECRET;
+  const rawNhostJwtPublicKey = rawEnv.NHOST_JWT_PUBLIC_KEY_PEM;
+  const rawNhostJwtIssuer = rawEnv.NHOST_JWT_ISSUER;
+  const rawNhostJwtAudience = rawEnv.NHOST_JWT_AUDIENCE;
 
   const nhostSubdomain = !isPlaceholderValue(rawNhostSubdomain)
     ? rawNhostSubdomain!.trim()
@@ -292,7 +371,19 @@ export function loadAndValidateEnv(rawEnv: NodeJS.ProcessEnv = process.env): Ser
       : null);
 
   const hasNhostAdminSecret = !isPlaceholderValue(rawNhostAdminSecret);
-  const hasNhostJwtSecret = !isPlaceholderValue(rawNhostJwtSecret);
+  const parsedNhostJwt = parseNhostJwtSecretEnv(
+    rawNhostJwtSecret,
+    rawNhostJwtPublicKey,
+    rawNhostJwtIssuer
+  );
+  const hasNhostJwtSecret = Boolean(
+    parsedNhostJwt.jwtSecret || parsedNhostJwt.jwtPublicKeyPem
+  );
+  const nhostJwtAudience =
+    !isPlaceholderValue(rawNhostJwtAudience) && rawNhostJwtAudience
+      ? rawNhostJwtAudience.trim()
+      : null;
+
   const nhostConfigured = Boolean(
     validNhostPostgresUrl ||
       (nhostSubdomain && nhostRegion) ||
@@ -300,7 +391,7 @@ export function loadAndValidateEnv(rawEnv: NodeJS.ProcessEnv = process.env): Ser
       nhostStorageUrl
   );
 
-  // Supabase PostgreSQL configuration (Selected Default Provider)
+  // Supabase PostgreSQL configuration
   const rawSupabaseUrl = rawEnv.SUPABASE_URL;
   const rawSupabaseAnonKey = rawEnv.SUPABASE_ANON_KEY;
   const rawSupabaseServiceKey = rawEnv.SUPABASE_SERVICE_ROLE_KEY;
@@ -331,8 +422,8 @@ export function loadAndValidateEnv(rawEnv: NodeJS.ProcessEnv = process.env): Ser
       ? rawDatabaseUrl!.trim()
       : null;
 
-  // CRITICAL: Supabase is always the default selected provider.
-  // Nhost is never inferred automatically from NHOST_* env presence; it must be explicitly selected via DATABASE_PROVIDER="nhost".
+  // Provider selection: defaults to 'supabase' when DATABASE_PROVIDER is unset,
+  // and selects 'nhost' when DATABASE_PROVIDER="nhost" is explicitly configured.
   const databaseProvider = parseDatabaseProvider(
     rawEnv.DATABASE_PROVIDER,
     'supabase',
@@ -351,12 +442,19 @@ export function loadAndValidateEnv(rawEnv: NodeJS.ProcessEnv = process.env): Ser
     (hasValidSupabaseUrl && (hasSupabaseAnonKey || hasServiceRoleKey)) ||
     Boolean(validDatabaseUrl);
 
-  if (!supabaseConfigured && !(databaseProvider === 'nhost' && nhostConfigured)) {
+  if (databaseProvider === 'nhost' && !hasAnyPostgresConnectionString) {
+    issues.push({
+      variable: 'NHOST_POSTGRES_URL / DATABASE_URL',
+      severity: 'warning',
+      message:
+        'DATABASE_PROVIDER is set to "nhost", but NHOST_POSTGRES_URL / DATABASE_URL is not configured. Application cannot connect to live Nhost PostgreSQL until connection credentials are provided.',
+    });
+  } else if (!supabaseConfigured && !(databaseProvider === 'nhost' && nhostConfigured)) {
     issues.push({
       variable: 'SUPABASE_URL / SUPABASE_ANON_KEY / DATABASE_URL',
       severity: 'warning',
       message:
-        'Persistent Supabase PostgreSQL database (DATABASE_URL / SUPABASE_URL) is not configured. Application is running without persistent database storage.',
+        'Persistent PostgreSQL database (DATABASE_URL / NHOST_POSTGRES_URL / SUPABASE_URL) is not configured. Application is running without persistent database storage.',
     });
   }
 
@@ -379,7 +477,8 @@ export function loadAndValidateEnv(rawEnv: NodeJS.ProcessEnv = process.env): Ser
     postgres: {
       configured:
         hasAnyPostgresConnectionString ||
-        (databaseProvider === 'supabase' && supabaseConfigured),
+        (databaseProvider === 'supabase' && supabaseConfigured) ||
+        (databaseProvider === 'nhost' && nhostConfigured),
       provider: databaseProvider,
       connectionStringConfigured: hasAnyPostgresConnectionString,
       connectionString: resolvedConnectionString,
@@ -389,12 +488,20 @@ export function loadAndValidateEnv(rawEnv: NodeJS.ProcessEnv = process.env): Ser
       configured: nhostConfigured,
       subdomain: nhostSubdomain,
       region: nhostRegion,
-      postgresUrlConfigured: Boolean(validNhostPostgresUrl),
+      postgresUrl: validNhostPostgresUrl || (databaseProvider === 'nhost' ? validDatabaseUrl : null),
+      postgresUrlConfigured: Boolean(
+        validNhostPostgresUrl || (databaseProvider === 'nhost' && validDatabaseUrl)
+      ),
       authUrl: nhostAuthUrl,
       storageUrl: nhostStorageUrl,
       graphqlUrl: nhostGraphqlUrl,
+      adminSecret: hasNhostAdminSecret ? rawNhostAdminSecret!.trim() : null,
       adminSecretConfigured: hasNhostAdminSecret,
+      jwtSecret: parsedNhostJwt.jwtSecret,
       jwtSecretConfigured: hasNhostJwtSecret,
+      jwtPublicKeyPem: parsedNhostJwt.jwtPublicKeyPem,
+      jwtIssuer: parsedNhostJwt.jwtIssuer,
+      jwtAudience: nhostJwtAudience,
     },
     supabase: {
       configured: supabaseConfigured,

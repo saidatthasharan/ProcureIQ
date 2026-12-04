@@ -1,62 +1,56 @@
-# MyMark ProcureIQ — Engineering Status Report (Final Pre-Supabase Readiness Acceptance Gate)
+# MyMark ProcureIQ — Engineering Status Report (Phase F.3 Nhost Backend Integration — Issue #3)
 
 **Last Updated:** 2026-12-04  
 **Product Identity:** **MyMark ProcureIQ** *(Independent enterprise procurement intelligence product within the MyMark parent brand ecosystem — completely isolated infrastructure from MyMark ERP Ops, MyMark Edu Learn, and MyMark RevOps AI)*  
 **AI Studio Applet ID:** `47c15965-905e-44be-8276-cbed4ada1f46`  
 **Dev URL:** `https://ais-dev-m6z65mhyu5mfbqf7ilqu6e-1023257198414.asia-southeast1.run.app`  
 **Shared URL:** `https://ais-pre-m6z65mhyu5mfbqf7ilqu6e-1023257198414.asia-southeast1.run.app`  
-**Target GitHub Repository:** `saidatthasharan/ProcureIQ` (branch: `main`)  
-**Latest Verified GitHub Commit:** `25fab3f0408529b0d2a2f2ee89dbcfe6f47383b9` (`25fab3f`)  
-**Selected Production Database Provider:** **Supabase PostgreSQL (`DATABASE_PROVIDER="supabase"` default)**  
-**Final Pre-Supabase Readiness Verdict:** **`READY FOR SUPABASE CONNECTION`** *(100% of code-level blockers closed; ready to connect dedicated MyMark ProcureIQ Supabase project credentials)*
+**Target GitHub Repository:** `saidatthasharan/ProcureIQ` (branch: `main`, tracking issue: `https://github.com/saidatthasharan/ProcureIQ/issues/3`)  
+**Live Nhost Project:** Subdomain `ywwvkivogfhgkwnzprie` | Region: Mumbai (`ap-south-1`) | Provider: `DATABASE_PROVIDER="nhost"`  
+**Nhost Backend Integration Verdict:** **`CODE-COMPLETE & VERIFIED (57/57 Mocked Tests PASS; 1 Opt-In Live Nhost Test Skipped Pending Runtime Credentials)`**
 
 ---
 
-## 1. Reconciled Verification & Build Baseline (`52 / 52` Automated Tests Passing)
+## 1. Reconciled Verification & Build Baseline (`58` Automated Tests: `57` Passing + `1` Opt-In Live Nhost Gate)
 
 | Verification Gate | Exact Command | Result | Classification & Details |
 | :--- | :--- | :--- | :--- |
-| **Automated Test Suite (`52 / 52`)** | `npm test` (`tsx --test src/server/__tests__/backend.test.ts`) | **52 / 52 PASS** | **11 suites, 52 tests executed, 52 passed, 0 failed, 0 skipped, 1 conditional offline gate, 0 todo** |
+| **Automated Test Suite (`58` total)** | `npm test` (`tsx --test src/server/__tests__/backend.test.ts`) | **57 PASS / 0 FAIL / 1 SKIP** | **12 suites, 58 tests total: 57 mocked/unit/integration tests passed, 0 failed, 1 opt-in live Nhost network test explicitly skipped (`LIVE_NHOST_POSTGRES_URL` not injected in container)** |
 | **— Unit & Deterministic Domain Engine Tests** | `npm test` (Suites 1–7) | **30 / 30 PASS** | 8 Phase F.1 foundation + 11 Release 1 engine + 6 Release 2 sandbox/boundaries + 5 Release 3 fingerprinting/6-format doc/10-domain factory/5-stage RAG |
 | **— In-Memory API, JWT Auth & Static SQL Tests** | `npm test` (Suites 8–9) | **10 / 10 PASS** | 4 Phase F.2 API workflow/static SQL migration tests + 6 Phase F.3 JWT multi-alg (`HS256`/`RS256`/`ES256`), `kid` rotation, upload idempotency & 4-state health truth table tests |
-| **— Mock PostgreSQL & Mock Supabase Storage HTTP Tests** | `npm test` (Suites 10–11, Tests 1–5, 7–8) | **11 / 11 PASS** | Full 6-repository `PostgresPhaseF2RepositoryRegistry` lifecycle, `SupabasePrivateBinaryObjectStore` (`supplier-documents-vault`), database-backed membership verification (`public.users` + `public.organisation_memberships`), atomic rollback, and fail-closed production guards |
-| **— Conditional Live PostgreSQL Gate** | `npm test` (Suite 11, Test 6) | **1 / 1 PASS (Diagnostic Offline Gate)** | Executes live `NodePgPool` probe when `LIVE_POSTGRES_TEST_URL` is set; emits explicit diagnostic notice in offline CI (`0 live external DB / Storage tests executed`) |
-| **Live Supabase PostgreSQL & Live Supabase Storage Integration** | Pending `DATABASE_URL` + `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY` | **0 Executed (Awaiting Connection)** | Never counted in mock test totals; executes once dedicated MyMark ProcureIQ Supabase project is connected |
-| **TypeScript Static Analysis / Lint** | `npm run lint` (`tsc --noEmit`) | **PASS (0 errors)** | Zero TypeScript errors across frontend, backend, PostgreSQL repositories, storage adapter, and tests |
+| **— Mock PostgreSQL & Supabase Compatibility Tests** | `npm test` (Suites 10–11) | **12 / 12 PASS** | Full 6-repository `PostgresPhaseF2RepositoryRegistry` lifecycle, `SupabasePrivateBinaryObjectStore`, database-backed membership verification (`public.users` + `public.organisation_memberships`), atomic rollback, and fail-closed production guards |
+| **— Mock Nhost PostgreSQL, Auth, Storage & 6-Part Health Tests** | `npm test` (Suite 12, Tests 1–5) | **5 / 5 PASS** | Nhost provider config (`ywwvkivogfhgkwnzprie` / `ap-south-1`), Hasura JSON `NHOST_JWT_SECRET` parsing, Nhost migration compatibility, Hasura JWT claims (`https://hasura.io/jwt/claims`), `NhostPrivateBinaryObjectStore` (`POST /v1/files`, `GET /v1/files/{id}`), and 6-subsystem `/api/health` telemetry |
+| **— Opt-In Live Nhost Integration Gate** | `npm test` (Suite 12, Test 6) | **1 SKIPPED (Truthful Gate)** | Skipped unless `LIVE_NHOST_POSTGRES_URL` is provided at runtime; never falsely counted as a live Nhost pass without live credentials |
+| **TypeScript Static Analysis / Lint** | `npm run lint` (`tsc --noEmit`) | **PASS (0 errors)** | Zero TypeScript errors across frontend, backend, PostgreSQL repositories, Nhost storage adapter, auth middleware, and tests |
 | **Production Build** | `npm run build` (`vite build`) | **PASS** | Vite production assets compiled cleanly to `dist/` |
-| **SQL Migration Static Validation** | `GET /api/schema/migrations` | **PASS (`valid: true`)** | `validationScope: "static_sql_files_only"`, `liveDatabaseSchemaVerified: false`, 26 tables, 26 RLS tables, 50 policies, 12 indexes |
+| **SQL Migration Static Validation** | `GET /api/schema/migrations` | **PASS (`valid: true`)** | `validationScope: "static_sql_files_only"`, `nhostStorageBucketCompatible: true`, `providerNeutralAuthUserResolverPresent: true`, 26 tables, 26 RLS tables, 50 policies, 12 indexes |
 
 ---
 
-## 2. Explicit 4-State Persistence Architecture Truth Table
+## 2. Six-Subsystem Truthful Health Telemetry (`GET /api/health`)
 
-MyMark ProcureIQ never claims persistent database storage when running in memory or when only a read-only schema probe has succeeded. `SupabasePostgresAdapter.checkHealth()` and `GET /api/health` enforce:
+`/api/health` exposes both the 4-state `persistence` summary and separate, truthful status across all six required backend subsystems in `healthChecks`:
 
-| State | Condition | `configured` | `endpointReachable` | `schemaVerified` | `readWriteVerified` | `postgresRepositoryBound` | `activeRepositoryImplementation` | `activeObjectStoreImplementation` | `persistentStorageActive` | `activeStorageEngine` | `status` |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **1. In-Memory Dev Mode** | No Supabase / DB credentials configured (`NODE_ENV != production`) | `false` | `false` | `false` | `false` | `false` | `InMemoryPhaseF2RepositoryRegistry` | `InMemoryPrivateBinaryObjectStore` | **`false`** | `in_memory_ephemeral` | `NOT_CONFIGURED` |
-| **2. Credentials Present, Schema Unverified** | Credentials set, catalog/REST probe shows `< 26` tables | `true` | `true` / `false` | `false` | `false` | `false` | `PostgresPhaseF2RepositoryRegistry` / `InMemory...` | `SupabasePrivateBinaryObjectStore` / `InMemory...` | **`false`** | `in_memory_ephemeral` | `REACHABLE_SCHEMA_UNVERIFIED` |
-| **3. Schema Verified, Read/Write Unverified** | All 26 tables verified, but transactional read/write probe or repo binding not active | `true` | `true` | `true` | `false` | `true` / `false` | `PostgresPhaseF2RepositoryRegistry` / `InMemory...` | `SupabasePrivateBinaryObjectStore` / `InMemory...` | **`false`** | `in_memory_ephemeral` | `SCHEMA_VERIFIED_READ_WRITE_UNVERIFIED` |
-| **4. Fully Verified Supabase Persistence** | 26-table schema verified + transactional read/write probe verified + `PostgresPhaseF2RepositoryRegistry` bound | `true` | `true` | `true` | `true` | `true` | `PostgresPhaseF2RepositoryRegistry` | `SupabasePrivateBinaryObjectStore` | **`true`** | `supabase_postgres_persistent` | `CONNECTED` |
+1. **`postgresConnectivity`**: `VERIFIED` | `UNREACHABLE` | `NOT_CONFIGURED` (verifies actual `SELECT 1` over `pg.Pool`; never reports `VERIFIED` merely because `NHOST_POSTGRES_URL` or `DATABASE_URL` is set).
+2. **`migrationSchemaVerification`**: `VERIFIED` | `INCOMPLETE` | `UNVERIFIED` (verifies all 26 required Phase F.2 tables in `information_schema.tables`).
+3. **`transactionalReadWriteVerification`**: `VERIFIED` | `UNVERIFIED` (verifies `BEGIN`, `SET LOCAL ROLE procureiq_app` non-superuser check, `set_config(..., true)`, `ROLLBACK`, `RESET ALL`).
+4. **`authenticationConfiguration`**: `CONFIGURED` | `SIMULATION_FALLBACK` (reports active auth provider `'nhost'` | `'supabase'` | `'local_simulation'`, `jwtVerificationConfigured`, and `databaseBackedMembershipRequired: true`).
+5. **`privateDocumentStorage`**: `PERSISTENT_PRIVATE_VAULT` | `EPHEMERAL_IN_MEMORY` (reports active implementation `'NhostPrivateBinaryObjectStore'` | `'SupabasePrivateBinaryObjectStore'` | `'InMemoryPrivateBinaryObjectStore'` and bucket `'supplier-documents-vault'`).
+6. **`activeRepositoryImplementation`**: `PERSISTENT_POSTGRES` | `EPHEMERAL_IN_MEMORY` (reports `'PostgresPhaseF2RepositoryRegistry'` vs `'InMemoryPhaseF2RepositoryRegistry'`).
 
 ---
 
-## 3. Code-Level Remediations Completed in Final Pre-Supabase Readiness Gate
+## 3. Nhost Backend Integration Deliverables Completed (Issue #3)
 
-1. **Persistent Private Supabase Storage Adapter (`SupabasePrivateBinaryObjectStore` in `src/server/repositories/postgresPhaseF2Repositories.ts`)**:
-   - Uses dedicated private bucket `supplier-documents-vault` (`public = FALSE`).
-   - Enforces organisation-scoped object keys (`validateOrganisationScopedObjectPath`: `{org_id}/{rfx_id}/{supplier_id}/v{n}_{filename}`) on every upload and download, rejecting path traversal (`400 INVALID_STORAGE_OBJECT_KEY`) and cross-tenant paths (`403 CROSS_ORGANISATION_ACCESS_DENIED`).
-   - Enforces `x-upsert: false` on upload so immutable document versions can never be overwritten (`403 DOCUMENT_VERSION_IMMUTABLE`).
-   - Verifies SHA-256 content hashes before upload (`422 DOCUMENT_HASH_MISMATCH`) and after download (`500 DOCUMENT_INTEGRITY_VERIFICATION_FAILED`).
-   - Executes inside the PostgreSQL transaction in `PostgresDocumentVaultRepository.saveDocumentAndVersion()` so any storage upload failure atomically rolls back PostgreSQL document metadata.
-   - Blocks production from silently using `InMemoryPrivateBinaryObjectStore` (`503 PRODUCTION_IN_MEMORY_STORAGE_FORBIDDEN`).
-   - Keeps `SUPABASE_SERVICE_ROLE_KEY` in a private `#serviceRoleKey` field, redacts tokens from error logs, and never exposes credentials to `/api/health` or the browser.
-2. **Database-Backed Organisation Membership & Role Verification (`src/server/middleware/isolationGuard.ts` & `PostgresOrganisationRepository`)**:
-   - After cryptographic JWT verification (`HS256`/`RS256`/`ES256` with `kid` key rotation), `SupabaseJwtSessionIdentityResolver.resolveContextAsync()` queries `organisationsRepository.verifyDatabaseMembership({ authSubject: claims.sub, requestedOrgId })` against `public.users` and `public.organisation_memberships`.
-   - Rejects deactivated users (`is_active = false`) with `403 USER_ACCOUNT_INACTIVE`.
-   - Rejects unprovisioned or revoked users attempting to access an existing organisation with `403 ORG_MEMBERSHIP_NOT_FOUND`.
-   - Rejects any JWT role claim or request header that conflicts with the user's authoritative database membership role (`403 ROLE_ESCALATION_FORBIDDEN`).
-   - Resolves `orgId` and `actorRole` directly from `public.organisation_memberships` even when a valid Supabase JWT contains only `sub`.
-3. **Complete 6-Repository PostgreSQL Runtime & Fail-Closed Production Enforcement (`src/server/repositories/postgresPhaseF2Repositories.ts` & `src/server/app.ts`)**:
-   - All 6 operational repositories (`organisations`, `rfxEvents`, `documentVault`, `extractions`, `scenariosAndAwards`, `auditLedger`) execute parameterised SQL inside `executeTenantScopedTransaction()` (`BEGIN`, `SET LOCAL ROLE procureiq_app`, `set_config('request.jwt.claim.sub', ...)`, `set_config('procureiq.org_id', ...)`, `COMMIT`/`ROLLBACK`, `RESET ALL`, `client.release()`).
-   - Production startup fails closed (`503 PRODUCTION_IN_MEMORY_FALLBACK_FORBIDDEN` and `503 PRODUCTION_IN_MEMORY_STORAGE_FORBIDDEN`) if PostgreSQL or private Supabase Storage is unconfigured.
+1. **Nhost PostgreSQL & Migration Compatibility (`supabase/migrations/0002_phase_f2_rls_and_storage_policies.sql` & `src/server/database/postgresClient.ts`)**:
+   - Grants `procureiq_app` to `nhost_admin` and `nhost_hasura` when present in `pg_roles`.
+   - Updates `public.current_auth_user_id()` to resolve authenticated user UUIDs from `procureiq.auth_user_id`, `request.jwt.claim.sub`, `request.jwt.claims` (`sub` and `{https://hasura.io/jwt/claims,x-hasura-user-id}`), and `hasura.user`.
+   - Detects Nhost's `hasura-storage` schema (`storage.buckets.max_upload_file_size`) and provisions the private 25 MB bucket `supplier-documents-vault` cleanly on Nhost PostgreSQL while preserving Supabase `storage.buckets` + `storage.objects` compatibility.
+2. **Nhost Private Document Storage (`NhostPrivateBinaryObjectStore` in `src/server/repositories/postgresPhaseF2Repositories.ts`)**:
+   - Uses the official Nhost Storage REST API (`POST ${storageUrl}/files` with `multipart/form-data`, `bucket-id: 'supplier-documents-vault'`, `metadata[]`, `file[]`, and `x-hasura-admin-secret`; `GET ${storageUrl}/files/${fileId}`).
+   - Derives deterministic UUIDv5-style file IDs (`deriveDeterministicNhostFileId`) from canonical organisation-scoped object keys so immutable document versions can never be overwritten (`403 DOCUMENT_VERSION_IMMUTABLE`).
+   - Enforces 25 MB upload limit (`413 DOCUMENT_FILE_TOO_LARGE`), SHA-256 verification before upload (`422 DOCUMENT_HASH_MISMATCH`) and after download (`500 DOCUMENT_INTEGRITY_VERIFICATION_FAILED`), cross-organisation denial (`403 CROSS_ORGANISATION_ACCESS_DENIED`), zero public URLs, and redaction of `#adminSecret`.
+3. **Nhost Authentication & Database-Backed RBAC (`src/server/middleware/isolationGuard.ts` & `src/server/config/env.ts`)**:
+   - Supports `NHOST_JWT_SECRET` in both raw secret string format and Hasura JSON format (`{"type":"HS256"|"RS256"|"ES256","key":"...","issuer":"..."}`), plus `NHOST_PREVIOUS_JWT_SECRETS`, `NHOST_JWT_PUBLIC_KEY_PEM`, `NHOST_JWT_KEYS_JSON`, `NHOST_JWT_ISSUER`, and `NHOST_JWT_AUDIENCE`.
+   - Validates `https://hasura.io/jwt/claims` (`x-hasura-user-id`, `x-hasura-default-role`, `x-hasura-allowed-roles`, `x-hasura-org-id`, `x-hasura-procureiq-role`), blocks `admin` / `nhost_admin` / `service_role` tokens on client routes (`403 SERVICE_ROLE_TOKEN_FORBIDDEN`), and enforces authoritative membership & role checks against `public.users` and `public.organisation_memberships`.
+

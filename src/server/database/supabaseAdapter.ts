@@ -21,6 +21,7 @@ export type ActiveRepositoryImplementation =
   | 'InMemoryPhaseF2RepositoryRegistry';
 
 export type ActiveObjectStoreImplementation =
+  | 'NhostPrivateBinaryObjectStore'
   | 'SupabasePrivateBinaryObjectStore'
   | 'InMemoryPrivateBinaryObjectStore';
 
@@ -38,6 +39,7 @@ export interface DatabaseHealthReport {
   activeStorageEngine:
     | 'in_memory_ephemeral'
     | 'supabase_postgres_persistent'
+    | 'nhost_postgres_persistent'
     | 'postgres_persistent';
   mode: DatabaseConnectionMode;
   status: PersistenceStatusCode;
@@ -121,9 +123,15 @@ export class SupabasePostgresAdapter implements IDatabaseAdapter {
     this.executeLiveReadWriteProbe = Boolean(options.executeLiveReadWriteProbe);
     this.activeObjectStoreImplementation =
       options.activeObjectStoreImplementation ??
-      (this.env.supabase.url && this.env.supabase.serviceRoleKeyConfigured
-        ? 'SupabasePrivateBinaryObjectStore'
-        : 'InMemoryPrivateBinaryObjectStore');
+      (this.env.databaseProvider === 'nhost' &&
+      this.env.nhost.storageUrl &&
+      this.env.nhost.adminSecretConfigured
+        ? 'NhostPrivateBinaryObjectStore'
+        : this.env.supabase.url && this.env.supabase.serviceRoleKeyConfigured
+          ? 'SupabasePrivateBinaryObjectStore'
+          : this.env.nhost.storageUrl && this.env.nhost.adminSecretConfigured
+            ? 'NhostPrivateBinaryObjectStore'
+            : 'InMemoryPrivateBinaryObjectStore');
   }
 
   public isConfigured(): boolean {
@@ -275,6 +283,10 @@ export class SupabasePostgresAdapter implements IDatabaseAdapter {
 
         // State 4: Fully verified PostgreSQL persistence
         if (isFullyBoundAndVerified) {
+          const resolvedEngine =
+            provider === 'nhost'
+              ? 'nhost_postgres_persistent'
+              : 'supabase_postgres_persistent';
           return {
             configured: true,
             provider,
@@ -284,9 +296,9 @@ export class SupabasePostgresAdapter implements IDatabaseAdapter {
             readWriteVerified: true,
             postgresRepositoryBound: true,
             activeRepositoryImplementation: 'PostgresPhaseF2RepositoryRegistry',
-        activeObjectStoreImplementation,
+            activeObjectStoreImplementation,
             persistentStorageActive: true,
-            activeStorageEngine: 'supabase_postgres_persistent',
+            activeStorageEngine: resolvedEngine,
             mode,
             status: 'CONNECTED',
             message: `PostgreSQL database (${provider}) is reachable, all ${verifiedTablesCount} Phase F.2 tables are verified, and persistent read/write repositories are active.`,

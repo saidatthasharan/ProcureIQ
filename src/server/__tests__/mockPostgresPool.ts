@@ -182,6 +182,9 @@ export class StatefulMockPostgresPool implements IPostgresPool {
             sessionVars['procureiq.user_role'] = String(params[3] ?? '');
             sessionVars['procureiq.environment_scope'] = String(params[4] ?? '');
             sessionVars['procureiq.actor_identity'] = String(params[5] ?? '');
+            if (sql.includes("set_config('procureiq.auth_user_id'")) {
+              sessionVars['procureiq.auth_user_id'] = String(params[0] ?? '');
+            }
           } else {
             sessionVars['request.jwt.claim.sub'] = String(params[0] ?? '');
             sessionVars['procureiq.org_id'] = String(params[1] ?? '');
