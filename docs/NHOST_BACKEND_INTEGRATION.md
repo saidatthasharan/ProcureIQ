@@ -51,19 +51,27 @@ Do not run migrations against a different project or use a production/customer d
 
 ## 4. Configure Nhost Storage permissions (required)
 
-Creating a private bucket does not grant file access. Nhost Storage follows a deny-by-default permission model. Its multi-tenant guidance requires a relationship from `storage.files` to an organisation record, or a database view / relationship that exposes the organisation from file metadata. The `X-Hasura-Org-Id` session variable can then be compared to that related organisation value.
+Creating a private bucket does not grant file access. Nhost Storage follows a deny-by-default permission model. Configure the `user` role in the Nhost Dashboard under **Storage → Permissions** for the private `supplier-documents-vault` bucket.
 
-**Current schema gap:** `public.supplier_document_versions` already stores `org_id` and `storage_object_key`, but it does not currently store the deterministic Nhost Storage file UUID (`storage_file_id`) and the repository does not yet include Hasura metadata defining a `storage.files` relationship to the document-version row. Therefore the organisation-scoped Storage permission is not fully configured by the current SQL migrations.
+The application sends a Hasura admin session from the trusted backend only: `x-hasura-admin-secret`, `x-hasura-role: user`, the database-verified `x-hasura-user-id`, `x-hasura-org-id`, and the application role. It also sends `x-hasura-procureiq-storage-path-prefix`, constructed on the server as `{verified-org-id}/%`. The organisation ID comes from the active database membership, not a request header. LIKE metacharacters in that ID are escaped before the prefix is added.
 
-Before enabling Storage access for the `user` role:
+Set the `user` role permissions on `storage.files` as follows (combine the conditions with AND):
 
-1. Add a forward-only migration to store the deterministic Nhost file UUID against the existing `supplier_document_versions` row (or create an equivalent dedicated file-to-organisation mapping table).
-2. Track a Hasura relationship from `storage.files.id` to that mapping row in the Nhost project's Hasura metadata.
-3. Configure the `user` role's **Download** permission on `storage.files` with a relationship check that the related row's `org_id` equals `X-Hasura-Org-Id`, and restrict the bucket to `supplier-documents-vault`.
-4. Configure **Upload** only for the private bucket and only through the trusted backend's admin session. The backend must continue to validate the active DB membership and organisation-scoped object path before making the upload call. Do not expose the admin secret or Nhost Storage write endpoint to browser code.
-5. Do not grant **Replace** or **Delete** to the application's `user` role; immutable versions must remain prohibited from overwrite.
+- **Upload / insert check:** `bucket_id` equals `supplier-documents-vault`; `name` `_like` `X-Hasura-ProcureIQ-Storage-Path-Prefix`.
+- **Download / select filter:** the same bucket check and the same `name` `_like` session-variable check.
+- **Replace / update:** no permission.
+- **Delete:** no permission.
 
-Do not enable a broad `user` Download permission for the bucket, and do not infer that `metadata.orgId` alone is enforced unless the corresponding Hasura view/relationship and permission rule have been created and tested. Until the mapping and relationship exist, the live Storage acceptance gate is expected to fail closed; ProcureIQ must not be marked live-ready.
+The object key format is `{org_id}/{rfx_id}/{supplier_id}/v{n}_{filename}`; the Storage `name` therefore starts with the verified organisation ID followed by `/`. The session-variable pattern scopes both upload and download to that organisation without a second file-mapping table or relationship.
+
+Nhost's Hasura admin-session mechanism allows the server to attach a role and session variables while still applying the selected role's permission rules. Keep `NHOST_ADMIN_SECRET` server-side only. Do not expose it, the Storage URL as an application upload path, or the custom session header to browser code. The API must continue to verify membership and enforce the organisation path before any Storage request.
+
+Test three cases before acceptance:
+1. A tenant A server request can upload and download a file under the tenant A prefix.
+2. A tenant A request cannot download a tenant B key, and a user JWT without the server-generated path-prefix claim cannot access files in the private bucket.
+3. Replace and Delete are denied for the application `user` role.
+
+Until these dashboard permission rules and the live upload/download checks are applied and pass, the private vault is not live-ready.
 
 ## 5. Health and live integration verification
 
