@@ -7,11 +7,27 @@
 **Shared URL:** `https://ais-pre-m6z65mhyu5mfbqf7ilqu6e-1023257198414.asia-southeast1.run.app`  
 **Target GitHub Repository:** `saidatthasharan/ProcureIQ` (branch: `main`, tracking issue: `https://github.com/saidatthasharan/ProcureIQ/issues/3`)  
 **Live Nhost Project:** Subdomain `ywwvkivogfhgkwnzprie` | Region: Mumbai (`ap-south-1`) | Provider: `DATABASE_PROVIDER="nhost"`  
-**Nhost Backend Integration Verdict:** **`CODE-COMPLETE & VERIFIED (57/57 Mocked Tests PASS; 1 Opt-In Live Nhost Test Skipped Pending Runtime Credentials)`**
+**Nhost Backend Integration Verdict:** **`IMPLEMENTED, NOT LIVE-VERIFIED — the previous CI gate checked only PostgreSQL SELECT 1; Storage upload/download and actual AI Studio runtime configuration remain unverified.`**
 
 ---
 
-## 1. Reconciled Verification & Build Baseline (`58` Automated Tests: `57` Passing + `1` Opt-In Live Nhost Gate)
+
+## Current Release Reconciliation — 6 December 2026
+
+The original verification numbers below describe the earlier `main` baseline, not a successful live Nhost acceptance run. Reinspection found these gaps:
+
+1. The opt-in live test named PostgreSQL & Storage checked only `SELECT 1` on PostgreSQL. It did not call the Nhost Storage API.
+2. The mocked Storage test checked the admin-secret header but did not assert the Hasura role and tenant/user session variables needed to scope the privileged Storage request.
+3. The health endpoint inferred `PERSISTENT_PRIVATE_VAULT` from configured Storage URL and admin secret values. That is configuration evidence, not proof of an upload/download round trip.
+4. The guide's JWT issuer example used `hasura-auth`; the target Nhost Auth session issuer must be verified against the actual token's `iss` claim.
+5. The Nhost Storage project still needs explicit `storage.files` Upload/Download permissions for the `user` role, scoped to `supplier-documents-vault` and the `X-Hasura-Org-Id` session variable. The SQL bucket migration does not create these Hasura permission rules.
+
+A feature branch `fix/nhost-storage-session-and-live-verification` now scopes Storage requests to the database-verified user/organisation/application role, makes the health status explicitly `CONFIGURED_UNVERIFIED`, updates the issuer fixture, and adds an opt-in live Storage upload/download/cleanup test. This branch is not yet merged or deployed; its CI results and a real Nhost run are still required.
+
+**Current release decision:** Do not import the ProcureIQ demo pack into Nhost or record ProcureIQ as a working live demo until the Storage permissions have been configured and both live PostgreSQL and live Storage checks pass. No secrets, Nhost project settings, or production data have been changed as part of this code-only branch.
+
+---
+## 1. Historical Verification & Build Baseline (`58` Automated Tests: `57` Passing + `1` Opt-In Live Nhost Gate)
 
 | Verification Gate | Exact Command | Result | Classification & Details |
 | :--- | :--- | :--- | :--- |
@@ -35,7 +51,7 @@
 2. **`migrationSchemaVerification`**: `VERIFIED` | `INCOMPLETE` | `UNVERIFIED` (verifies all 26 required Phase F.2 tables in `information_schema.tables`).
 3. **`transactionalReadWriteVerification`**: `VERIFIED` | `UNVERIFIED` (verifies `BEGIN`, `SET LOCAL ROLE procureiq_app` non-superuser check, `set_config(..., true)`, `ROLLBACK`, `RESET ALL`).
 4. **`authenticationConfiguration`**: `CONFIGURED` | `SIMULATION_FALLBACK` (reports active auth provider `'nhost'` | `'supabase'` | `'local_simulation'`, `jwtVerificationConfigured`, and `databaseBackedMembershipRequired: true`).
-5. **`privateDocumentStorage`**: `PERSISTENT_PRIVATE_VAULT` | `EPHEMERAL_IN_MEMORY` (reports active implementation `'NhostPrivateBinaryObjectStore'` | `'SupabasePrivateBinaryObjectStore'` | `'InMemoryPrivateBinaryObjectStore'` and bucket `'supplier-documents-vault'`).
+5. **`privateDocumentStorage`**: the revised branch reports `CONFIGURED_UNVERIFIED` | `EPHEMERAL_IN_MEMORY`. A configured adapter is not the same as a verified live upload/download; a live test is required before calling the private vault operational.
 6. **`activeRepositoryImplementation`**: `PERSISTENT_POSTGRES` | `EPHEMERAL_IN_MEMORY` (reports `'PostgresPhaseF2RepositoryRegistry'` vs `'InMemoryPhaseF2RepositoryRegistry'`).
 
 ---
@@ -47,7 +63,7 @@
    - Updates `public.current_auth_user_id()` to resolve authenticated user UUIDs from `procureiq.auth_user_id`, `request.jwt.claim.sub`, `request.jwt.claims` (`sub` and `{https://hasura.io/jwt/claims,x-hasura-user-id}`), and `hasura.user`.
    - Detects Nhost's `hasura-storage` schema (`storage.buckets.max_upload_file_size`) and provisions the private 25 MB bucket `supplier-documents-vault` cleanly on Nhost PostgreSQL while preserving Supabase `storage.buckets` + `storage.objects` compatibility.
 2. **Nhost Private Document Storage (`NhostPrivateBinaryObjectStore` in `src/server/repositories/postgresPhaseF2Repositories.ts`)**:
-   - Uses the official Nhost Storage REST API (`POST ${storageUrl}/files` with `multipart/form-data`, `bucket-id: 'supplier-documents-vault'`, `metadata[]`, `file[]`, and `x-hasura-admin-secret`; `GET ${storageUrl}/files/${fileId}`).
+   - Uses the Nhost Storage REST API (`POST /files`, `GET /files/{id}`) with a server-side Hasura admin session scoped by the active database-verified user, organisation and application role. Nhost Dashboard Storage permissions must separately grant user-role Upload/Download constrained to the same organisation.
    - Derives deterministic UUIDv5-style file IDs (`deriveDeterministicNhostFileId`) from canonical organisation-scoped object keys so immutable document versions can never be overwritten (`403 DOCUMENT_VERSION_IMMUTABLE`).
    - Enforces 25 MB upload limit (`413 DOCUMENT_FILE_TOO_LARGE`), SHA-256 verification before upload (`422 DOCUMENT_HASH_MISMATCH`) and after download (`500 DOCUMENT_INTEGRITY_VERIFICATION_FAILED`), cross-organisation denial (`403 CROSS_ORGANISATION_ACCESS_DENIED`), zero public URLs, and redaction of `#adminSecret`.
 3. **Nhost Authentication & Database-Backed RBAC (`src/server/middleware/isolationGuard.ts` & `src/server/config/env.ts`)**:
