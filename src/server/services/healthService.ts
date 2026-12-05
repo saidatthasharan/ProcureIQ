@@ -34,10 +34,11 @@ export interface SixSubsystemHealthTelemetry {
     databaseBackedMembershipRequired: boolean;
   };
   privateDocumentStorage: {
-    status: 'PERSISTENT_PRIVATE_VAULT' | 'EPHEMERAL_IN_MEMORY';
+    status: 'CONFIGURED_UNVERIFIED' | 'EPHEMERAL_IN_MEMORY';
     implementation: ActiveObjectStoreImplementation;
     bucketName: 'supplier-documents-vault';
     persistentPrivateVaultConfigured: boolean;
+    liveUploadDownloadVerified: boolean;
   };
   activeRepositoryImplementation: {
     status: 'PERSISTENT_POSTGRES' | 'EPHEMERAL_IN_MEMORY';
@@ -219,12 +220,14 @@ export class HealthService {
           databaseBackedMembershipRequired: true,
         },
         privateDocumentStorage: {
+          // Configuration alone cannot prove that live Storage permissions and file I/O work.
           status: persistentPrivateVaultConfigured
-            ? 'PERSISTENT_PRIVATE_VAULT'
+            ? 'CONFIGURED_UNVERIFIED'
             : 'EPHEMERAL_IN_MEMORY',
           implementation: activeObjectStoreImplementation,
           bucketName: 'supplier-documents-vault',
           persistentPrivateVaultConfigured,
+          liveUploadDownloadVerified: false,
         },
         activeRepositoryImplementation: {
           status:
