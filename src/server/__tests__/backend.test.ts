@@ -4336,7 +4336,7 @@ describe('Suite 12 — Phase F.3 Nhost Backend Integration (Subdomain ywwvkivogf
       parsedJwt.jwtSecret,
       'nhost-mumbai-hs256-signing-secret-key-2026-verified'
     );
-    assert.equal(parsedJwt.jwtIssuer, 'hasura-auth');
+    assert.equal(parsedJwt.jwtIssuer, 'https://ywwvkivogfhgkwnzprie.auth.ap-south-1.nhost.run/v1');
     assert.equal(parsedJwt.jwtPublicKeyPem, null);
 
     const env = loadAndValidateEnv({
@@ -4373,7 +4373,7 @@ describe('Suite 12 — Phase F.3 Nhost Backend Integration (Subdomain ywwvkivogf
     );
     assert.equal(env.nhost.adminSecretConfigured, true);
     assert.equal(env.nhost.jwtSecretConfigured, true);
-    assert.equal(env.nhost.jwtIssuer, 'hasura-auth');
+    assert.equal(env.nhost.jwtIssuer, 'https://ywwvkivogfhgkwnzprie.auth.ap-south-1.nhost.run/v1');
 
     const migrationReport = validatePhaseF2Migrations();
     assert.equal(migrationReport.valid, true);
@@ -4533,7 +4533,7 @@ describe('Suite 12 — Phase F.3 Nhost Backend Integration (Subdomain ywwvkivogf
     );
     const verifiedClaims = verifyNhostJwtToken(validNhostToken, {
       jwtSecret: nhostSecret,
-      expectedIssuer: 'hasura-auth',
+      expectedIssuer: 'https://ywwvkivogfhgkwnzprie.auth.ap-south-1.nhost.run/v1',
     });
     assert.equal(verifiedClaims.sub, 'f47ac10b-58cc-4372-a567-0e02b2c3d479');
 
