@@ -413,7 +413,8 @@ export function deriveDeterministicNhostFileId(canonicalObjectKey: string): stri
  * Security & Integrity Guarantees:
  * 1. Uses dedicated private bucket `supplier-documents-vault` (`storage.buckets`).
  * 2. Never exposes or constructs public or presigned URLs; all access is authenticated backend-only.
- * 3. Keeps `adminSecret` strictly server-side in a private `#adminSecret` field and redacts it from all errors.
+ * 3. Uses a server-side Hasura admin session scoped to the database-verified user, organisation,
+ *    and procurement role; the admin secret is never exposed to clients and is redacted from errors.
  * 4. Enforces organisation-scoped object paths (`{org_id}/{rfx_id}/{supplier_id}/v{n}_{filename}`)
  *    on both upload (`putObject`) and download (`getObject`).
  * 5. Enforces immutable document versions via deterministic file UUIDs (rejects duplicate uploads with `403 DOCUMENT_VERSION_IMMUTABLE`).
@@ -465,6 +466,32 @@ export class NhostPrivateBinaryObjectStore implements IPrivateBinaryObjectStore 
       .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]');
   }
 
+  private buildAdminSessionHeaders(ctx: RequestIsolationContext): Record<string, string> {
+    if (
+      ctx.identityResolutionMode !== 'trusted_server_session' ||
+      !ctx.authUserId ||
+      !ctx.membershipVerifiedFromDatabase
+    ) {
+      throw new ApiError(
+        403,
+        'NHOST_STORAGE_SESSION_UNVERIFIED',
+        'Nhost private storage requires an authenticated user with an active database-verified organisation membership.'
+      );
+    }
+
+    // Escape LIKE metacharacters in the organisation identifier so a tenant ID
+    // cannot widen its own Storage permission prefix.
+    const safeOrgId = ctx.orgId.replace(/[\\%_]/g, '\\$&');
+    return {
+      'x-hasura-admin-secret': this.#adminSecret,
+      'x-hasura-role': 'user',
+      'x-hasura-user-id': ctx.authUserId,
+      'x-hasura-org-id': ctx.orgId,
+      'x-hasura-procureiq-role': ctx.actorRole,
+      'x-hasura-procureiq-storage-path-prefix': `${safeOrgId}/%`,
+    };
+  }
+
   public async putObject(
     ctx: RequestIsolationContext,
     storageObjectKey: string,
@@ -501,6 +528,7 @@ export class NhostPrivateBinaryObjectStore implements IPrivateBinaryObjectStore 
     );
     const fileId = deriveDeterministicNhostFileId(validatedPath.canonicalObjectKey);
     const targetUrl = `${this.storageUrl}/files`;
+    const sessionHeaders = this.buildAdminSessionHeaders(ctx);
 
     const formData = new FormData();
     formData.append('bucket-id', this.bucketName);
@@ -527,11 +555,7 @@ export class NhostPrivateBinaryObjectStore implements IPrivateBinaryObjectStore 
     try {
       response = await this.fetchFn(targetUrl, {
         method: 'POST',
-        headers: {
-          'x-hasura-admin-secret': this.#adminSecret,
-          'x-procureiq-org-id': ctx.orgId,
-          'x-procureiq-sha256': expectedSha256,
-        },
+        headers: sessionHeaders,
         body: formData,
       });
     } catch (err) {
@@ -589,15 +613,13 @@ export class NhostPrivateBinaryObjectStore implements IPrivateBinaryObjectStore 
     );
     const fileId = deriveDeterministicNhostFileId(validatedPath.canonicalObjectKey);
     const targetUrl = `${this.storageUrl}/files/${encodeURIComponent(fileId)}`;
+    const sessionHeaders = this.buildAdminSessionHeaders(ctx);
 
     let response: Response;
     try {
       response = await this.fetchFn(targetUrl, {
         method: 'GET',
-        headers: {
-          'x-hasura-admin-secret': this.#adminSecret,
-          'x-procureiq-org-id': ctx.orgId,
-        },
+        headers: sessionHeaders,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
