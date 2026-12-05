@@ -481,13 +481,7 @@ export class NhostPrivateBinaryObjectStore implements IPrivateBinaryObjectStore 
 
     // Escape LIKE metacharacters in the organisation identifier so a tenant ID
     // cannot widen its own Storage permission prefix.
-    const safeOrgId = ctx.orgId.replace(/[\\%_]/g, '\\    return {
-      'x-hasura-admin-secret': this.#adminSecret,
-      'x-hasura-role': 'user',
-      'x-hasura-user-id': ctx.authUserId,
-      'x-hasura-org-id': ctx.orgId,
-      'x-hasura-procureiq-role': ctx.actorRole,
-    };');
+    const safeOrgId = ctx.orgId.replace(/[\\%_]/g, '\\$&');
     return {
       'x-hasura-admin-secret': this.#adminSecret,
       'x-hasura-role': 'user',
