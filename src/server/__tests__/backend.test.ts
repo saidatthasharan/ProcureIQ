@@ -4683,6 +4683,7 @@ describe('Suite 12 — Phase F.3 Nhost Backend Integration (Subdomain ywwvkivogf
         assert.equal(headers.get('x-hasura-role'), 'user');
         assert.ok(headers.get('x-hasura-user-id'));
         assert.equal(headers.get('x-hasura-org-id'), expectedOrgId);
+        assert.equal(headers.get('x-hasura-procureiq-storage-path-prefix'), `${expectedOrgId}/%`);
         assert.ok(['category_buyer', 'procurement_head', 'finance_controller', 'auditor'].includes(
           headers.get('x-hasura-procureiq-role') || ''
         ));
