@@ -11,7 +11,7 @@
 
 - **PostgreSQL:** `PostgresPhaseF2RepositoryRegistry` connects through `NHOST_POSTGRES_URL` (or the explicitly selected `DATABASE_URL`). Application transactions use the non-superuser `procureiq_app` role and transaction-local tenant/user claims.
 - **Authentication:** Nhost session JWTs are cryptographically verified by the API. The API then resolves the user's active organisation membership and application role from `public.users` and `public.organisation_memberships`. Request-supplied organisation or role selectors are not authoritative.
-- **Private document storage:** `NhostPrivateBinaryObjectStore` calls Nhost Storage's `/files` API using a server-side Hasura admin session. The request is scoped to the database-verified user and tenant using `x-hasura-role: user`, `x-hasura-user-id`, `x-hasura-org-id`, and `x-hasura-procureiq-role`. The admin secret must never reach browser code.
+- **Private document storage:** `NhostPrivateBinaryObjectStore` calls Nhost Storage's `/files` API using a server-side Hasura admin session. The request is scoped to the database-verified user and tenant using `x-hasura-role: user`, `x-hasura-user-id`, `x-hasura-org-id`, `x-hasura-procureiq-role`, and a server-generated `x-hasura-procureiq-storage-path-prefix` (`{org-id}/%`). The admin secret must never reach browser code.
 - **Document safeguards:** supplier files use the private `supplier-documents-vault` bucket, organisation-scoped object keys, deterministic file IDs, immutable versions, a 25 MB limit, and SHA-256 verification before upload and after download.
 
 ## 2. Server-side environment configuration
