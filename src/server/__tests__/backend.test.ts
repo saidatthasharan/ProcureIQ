@@ -4576,7 +4576,7 @@ describe('Suite 12 — Phase F.3 Nhost Backend Integration (Subdomain ywwvkivogf
       NHOST_JWT_SECRET: JSON.stringify({
         type: 'HS256',
         key: nhostSecret,
-        issuer: 'hasura-auth',
+        issuer: 'https://ywwvkivogfhgkwnzprie.auth.ap-south-1.nhost.run/v1',
       }),
     });
 
@@ -4978,7 +4978,7 @@ describe('Suite 12 — Phase F.3 Nhost Backend Integration (Subdomain ywwvkivogf
     },
     async () => {
       const livePool = createNodePgPool(process.env.LIVE_NHOST_POSTGRES_URL!);
-      const storageUrl = process.env.LIVE_NHOST_STORAGE_URL!.replace(/\\/+$/, '');
+      const storageUrl = process.env.LIVE_NHOST_STORAGE_URL!.replace(/\/+$/, '');
       const adminSecret = process.env.LIVE_NHOST_ADMIN_SECRET!;
       const authUserId = process.env.LIVE_NHOST_STORAGE_TEST_USER_ID!;
       const orgId = process.env.LIVE_NHOST_STORAGE_TEST_ORG_ID!;
