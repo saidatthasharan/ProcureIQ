@@ -51,15 +51,19 @@ Do not run migrations against a different project or use a production/customer d
 
 ## 4. Configure Nhost Storage permissions (required)
 
-Creating a private bucket does not grant file access. Nhost Storage follows a deny-by-default permission model. In the Nhost Dashboard open **Storage → Permissions**, then configure the `user` role on `storage.files`:
+Creating a private bucket does not grant file access. Nhost Storage follows a deny-by-default permission model. Its multi-tenant guidance requires a relationship from `storage.files` to an organisation record, or a database view / relationship that exposes the organisation from file metadata. The `X-Hasura-Org-Id` session variable can then be compared to that related organisation value.
 
-- **Upload:** allow only bucket `supplier-documents-vault`, and restrict the file metadata organisation (`metadata.orgId`) to the `X-Hasura-Org-Id` session variable.
-- **Download:** apply the same bucket and organisation condition.
-- **Replace/Delete:** do not grant these actions to the application's `user` role. Replacing immutable versions must remain prohibited.
+**Current schema gap:** `public.supplier_document_versions` already stores `org_id` and `storage_object_key`, but it does not currently store the deterministic Nhost Storage file UUID (`storage_file_id`) and the repository does not yet include Hasura metadata defining a `storage.files` relationship to the document-version row. Therefore the organisation-scoped Storage permission is not fully configured by the current SQL migrations.
 
-The API sets the Hasura session variables only after verifying the authenticated Nhost user against the application's active membership row. The Storage metadata check is an independent downstream enforcement layer. The SQL migrations currently provision the bucket; they do not automatically configure these Hasura Storage role permissions.
+Before enabling Storage access for the `user` role:
 
-Keep `NHOST_ADMIN_SECRET` in the server environment only. Do not store it in source code, client-side configuration, logs, test fixtures containing real values, or browser storage.
+1. Add a forward-only migration to store the deterministic Nhost file UUID against the existing `supplier_document_versions` row (or create an equivalent dedicated file-to-organisation mapping table).
+2. Track a Hasura relationship from `storage.files.id` to that mapping row in the Nhost project's Hasura metadata.
+3. Configure the `user` role's **Download** permission on `storage.files` with a relationship check that the related row's `org_id` equals `X-Hasura-Org-Id`, and restrict the bucket to `supplier-documents-vault`.
+4. Configure **Upload** only for the private bucket and only through the trusted backend's admin session. The backend must continue to validate the active DB membership and organisation-scoped object path before making the upload call. Do not expose the admin secret or Nhost Storage write endpoint to browser code.
+5. Do not grant **Replace** or **Delete** to the application's `user` role; immutable versions must remain prohibited from overwrite.
+
+Do not enable a broad `user` Download permission for the bucket, and do not infer that `metadata.orgId` alone is enforced unless the corresponding Hasura view/relationship and permission rule have been created and tested. Until the mapping and relationship exist, the live Storage acceptance gate is expected to fail closed; ProcureIQ must not be marked live-ready.
 
 ## 5. Health and live integration verification
 
