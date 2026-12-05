@@ -4328,7 +4328,7 @@ describe('Suite 12 — Phase F.3 Nhost Backend Integration (Subdomain ywwvkivogf
     const hasuraJsonSecret = JSON.stringify({
       type: 'HS256',
       key: 'nhost-mumbai-hs256-signing-secret-key-2026-verified',
-      issuer: 'hasura-auth',
+      issuer: 'https://ywwvkivogfhgkwnzprie.auth.ap-south-1.nhost.run/v1',
     });
 
     const parsedJwt = parseNhostJwtSecretEnv(hasuraJsonSecret);
@@ -4519,7 +4519,7 @@ describe('Suite 12 — Phase F.3 Nhost Backend Integration (Subdomain ywwvkivogf
     const validNhostToken = signHs256JwtToken(
       {
         sub: 'f47ac10b-58cc-4372-a567-0e02b2c3d479',
-        iss: 'hasura-auth',
+        iss: 'https://ywwvkivogfhgkwnzprie.auth.ap-south-1.nhost.run/v1',
         exp: nowSec + 3600,
         'https://hasura.io/jwt/claims': {
           'x-hasura-user-id': 'f47ac10b-58cc-4372-a567-0e02b2c3d479',
@@ -4541,7 +4541,7 @@ describe('Suite 12 — Phase F.3 Nhost Backend Integration (Subdomain ywwvkivogf
     const mismatchedSubToken = signHs256JwtToken(
       {
         sub: 'user-id-alpha',
-        iss: 'hasura-auth',
+        iss: 'https://ywwvkivogfhgkwnzprie.auth.ap-south-1.nhost.run/v1',
         exp: nowSec + 3600,
         'https://hasura.io/jwt/claims': {
           'x-hasura-user-id': 'user-id-beta',
@@ -4606,7 +4606,7 @@ describe('Suite 12 — Phase F.3 Nhost Backend Integration (Subdomain ywwvkivogf
       const standardNhostUserToken = signHs256JwtToken(
         {
           sub: 'f47ac10b-58cc-4372-a567-0e02b2c3d479',
-          iss: 'hasura-auth',
+          iss: 'https://ywwvkivogfhgkwnzprie.auth.ap-south-1.nhost.run/v1',
           exp: nowSec + 3600,
           'https://hasura.io/jwt/claims': {
             'x-hasura-user-id': 'f47ac10b-58cc-4372-a567-0e02b2c3d479',
@@ -4641,7 +4641,7 @@ describe('Suite 12 — Phase F.3 Nhost Backend Integration (Subdomain ywwvkivogf
       const nhostAdminToken = signHs256JwtToken(
         {
           sub: 'f47ac10b-58cc-4372-a567-0e02b2c3d479',
-          iss: 'hasura-auth',
+          iss: 'https://ywwvkivogfhgkwnzprie.auth.ap-south-1.nhost.run/v1',
           exp: nowSec + 3600,
           'https://hasura.io/jwt/claims': {
             'x-hasura-user-id': 'f47ac10b-58cc-4372-a567-0e02b2c3d479',
@@ -4678,11 +4678,21 @@ describe('Suite 12 — Phase F.3 Nhost Backend Integration (Subdomain ywwvkivogf
       const method = init?.method || 'GET';
       const headers = new Headers(init?.headers);
       const adminHeader = headers.get('x-hasura-admin-secret') || '';
+      const assertVerifiedAdminSession = (expectedOrgId: string) => {
+        assert.equal(adminHeader, secretAdminKey);
+        assert.equal(headers.get('x-hasura-role'), 'user');
+        assert.ok(headers.get('x-hasura-user-id'));
+        assert.equal(headers.get('x-hasura-org-id'), expectedOrgId);
+        assert.ok(['category_buyer', 'procurement_head', 'finance_controller', 'auditor'].includes(
+          headers.get('x-hasura-procureiq-role') || ''
+        ));
+      };
 
       // Ensure public URLs are never called
       assert.equal(urlStr.includes('/public/'), false);
 
       if (method === 'POST' && urlStr === `${nhostStorageUrl}/files`) {
+        assertVerifiedAdminSession('ORG-NHOST-VAULT-A');
         const form = init?.body as FormData;
         assert.ok(form instanceof FormData);
         const bucketId = String(form.get('bucket-id') || '');
@@ -4718,6 +4728,7 @@ describe('Suite 12 — Phase F.3 Nhost Backend Integration (Subdomain ywwvkivogf
       }
 
       if (method === 'GET' && urlStr.startsWith(`${nhostStorageUrl}/files/`)) {
+        assertVerifiedAdminSession('ORG-NHOST-VAULT-A');
         const fileId = decodeURIComponent(
           urlStr.slice(`${nhostStorageUrl}/files/`.length)
         );
@@ -4746,10 +4757,13 @@ describe('Suite 12 — Phase F.3 Nhost Backend Integration (Subdomain ywwvkivogf
       actorRole: 'category_buyer',
       identityResolutionMode: 'trusted_server_session',
       simulationNotice: 'Verified Nhost session',
+      authUserId: '4e8b0a2d-2e32-4e5e-9d0f-9b0f71b37a11',
+      membershipVerifiedFromDatabase: true,
     };
     const orgBCtx: RequestIsolationContext = {
       ...orgACtx,
       orgId: 'ORG-NHOST-VAULT-B',
+      authUserId: '63ef9bf5-7fc4-47e6-bf82-3cb9c7f34188',
     };
 
     const objectKey =
@@ -4759,7 +4773,20 @@ describe('Suite 12 — Phase F.3 Nhost Backend Integration (Subdomain ywwvkivogf
     );
     const validSha256 = sha256Hex(Buffer.from(rawBytes).toString('hex'));
 
-    // 4a: Upload succeeds and sends x-hasura-admin-secret + deterministic UUID
+    // 4a: Unverified identity is refused before the privileged Storage request.
+    await assert.rejects(
+      () => nhostStore.putObject(
+        { ...orgACtx, membershipVerifiedFromDatabase: false },
+        objectKey,
+        rawBytes,
+        validSha256
+      ),
+      (err: unknown) => Boolean(
+        err && typeof err === 'object' && 'code' in err &&
+        (err as { code: string }).code === 'NHOST_STORAGE_SESSION_UNVERIFIED'
+      )
+    );
+    // A verified database identity is mapped to Hasura role and tenant session variables.
     await nhostStore.putObject(orgACtx, objectKey, rawBytes, validSha256);
     const expectedFileId = deriveDeterministicNhostFileId(objectKey);
     assert.equal(storedFiles.has(expectedFileId), true);
@@ -4895,7 +4922,11 @@ describe('Suite 12 — Phase F.3 Nhost Backend Integration (Subdomain ywwvkivogf
       );
       assert.equal(
         body.healthChecks.privateDocumentStorage.status,
-        'PERSISTENT_PRIVATE_VAULT'
+        'CONFIGURED_UNVERIFIED'
+      );
+      assert.equal(
+        body.healthChecks.privateDocumentStorage.liveUploadDownloadVerified,
+        false
       );
       assert.equal(
         body.healthChecks.privateDocumentStorage.implementation,
@@ -4916,10 +4947,10 @@ describe('Suite 12 — Phase F.3 Nhost Backend Integration (Subdomain ywwvkivogf
   });
 
   it(
-    '6. [OPT-IN LIVE NHOST] Verifies live Nhost PostgreSQL & Storage connectivity against ywwvkivogfhgkwnzprie (ap-south-1) when LIVE_NHOST_POSTGRES_URL is supplied',
+    '6. [OPT-IN LIVE NHOST POSTGRES] Verifies live Nhost PostgreSQL connectivity when LIVE_NHOST_POSTGRES_URL is supplied',
     {
       skip: !process.env.LIVE_NHOST_POSTGRES_URL
-        ? 'LIVE_NHOST_POSTGRES_URL is not set in this container; skipping live Nhost network test (do not claim live pass without live credentials).'
+        ? 'LIVE_NHOST_POSTGRES_URL is not set in this container; skipping live Nhost PostgreSQL test (do not claim live pass without live credentials).'
         : false,
     },
     async () => {
