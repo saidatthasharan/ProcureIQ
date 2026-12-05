@@ -4963,5 +4963,75 @@ describe('Suite 12 — Phase F.3 Nhost Backend Integration (Subdomain ywwvkivogf
       }
     }
   );
+  it(
+    '7. [OPT-IN LIVE NHOST STORAGE] Verifies tenant-scoped private upload, download, and cleanup when live test credentials are supplied',
+    {
+      skip: !(
+        process.env.LIVE_NHOST_POSTGRES_URL &&
+        process.env.LIVE_NHOST_STORAGE_URL &&
+        process.env.LIVE_NHOST_ADMIN_SECRET &&
+        process.env.LIVE_NHOST_STORAGE_TEST_USER_ID &&
+        process.env.LIVE_NHOST_STORAGE_TEST_ORG_ID
+      )
+        ? 'Live Nhost Storage test requires LIVE_NHOST_POSTGRES_URL, LIVE_NHOST_STORAGE_URL, LIVE_NHOST_ADMIN_SECRET, LIVE_NHOST_STORAGE_TEST_USER_ID, and LIVE_NHOST_STORAGE_TEST_ORG_ID.'
+        : false,
+    },
+    async () => {
+      const livePool = createNodePgPool(process.env.LIVE_NHOST_POSTGRES_URL!);
+      const storageUrl = process.env.LIVE_NHOST_STORAGE_URL!.replace(/\\/+$/, '');
+      const adminSecret = process.env.LIVE_NHOST_ADMIN_SECRET!;
+      const authUserId = process.env.LIVE_NHOST_STORAGE_TEST_USER_ID!;
+      const orgId = process.env.LIVE_NHOST_STORAGE_TEST_ORG_ID!;
+      let uploadedFileId: string | null = null;
+      try {
+        const membershipRes = await livePool.query<{
+          role: RequestIsolationContext['actorRole'];
+          full_name: string;
+          is_active: boolean;
+        }>(
+          `SELECT om.role, u.full_name, u.is_active
+           FROM public.users u
+           JOIN public.organisation_memberships om ON om.user_id = u.id
+           WHERE u.auth_user_id = $1 AND om.org_id = $2
+           LIMIT 1`,
+          [authUserId, orgId]
+        );
+        const membership = membershipRes.rows[0];
+        assert.ok(membership, 'Live test user must have an organisation membership in Nhost PostgreSQL.');
+        assert.equal(membership.is_active, true, 'Live test user must be active.');
+
+        const liveCtx: RequestIsolationContext = {
+          orgId,
+          environmentScope: 'operational',
+          actorIdentity: membership.full_name,
+          actorRole: membership.role,
+          identityResolutionMode: 'trusted_server_session',
+          simulationNotice: 'Live Nhost storage integration test using database-verified membership.',
+          authUserId,
+          membershipVerifiedFromDatabase: true,
+        };
+        const store = new NhostPrivateBinaryObjectStore({ storageUrl, adminSecret });
+        const objectKey = `supplier-documents-vault/${orgId}/LIVE-${crypto.randomUUID()}/LIVE-${crypto.randomUUID()}/v1_probe_${crypto.randomUUID()}.txt`;
+        const rawBytes = new TextEncoder().encode(`ProcureIQ Nhost Storage integration probe ${new Date().toISOString()}`);
+        const expectedSha256 = sha256Hex(Buffer.from(rawBytes).toString('hex'));
+        uploadedFileId = deriveDeterministicNhostFileId(objectKey);
+
+        await store.putObject(liveCtx, objectKey, rawBytes, expectedSha256);
+        const downloaded = await store.getObject(liveCtx, objectKey, expectedSha256);
+        assert.ok(downloaded, 'Live Nhost Storage must return the uploaded private object.');
+        assert.deepEqual(Buffer.from(downloaded), Buffer.from(rawBytes));
+      } finally {
+        if (uploadedFileId) {
+          const cleanup = await fetch(`${storageUrl}/files/${encodeURIComponent(uploadedFileId)}`, {
+            method: 'DELETE',
+            headers: { 'x-hasura-admin-secret': adminSecret },
+          });
+          assert.ok(cleanup.ok || cleanup.status === 404, `Live Nhost Storage cleanup failed with HTTP ${cleanup.status}.`);
+        }
+        await livePool.end?.();
+      }
+    }
+  );
+
 });
 
