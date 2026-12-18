@@ -112,3 +112,22 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #A1A1AA;
 }
+
+
+/* MyMark ERP Ops shared visual language — harmonised product layer */
+@layer base {
+  :root {
+    --mymark-midnight: #211B42; --mymark-midnight-raised: #2C2554; --mymark-midnight-line: #3A3366;
+    --mymark-violet: #6655D9; --mymark-violet-hover: #5443C6; --mymark-violet-tint: #EFEDFC;
+    --mymark-canvas: #F5F6FA; --mymark-surface: #FFFFFF; --mymark-border: #E4E6EE;
+    --mymark-ink: #17162B; --mymark-muted: #585C72;
+    --aer-primary: var(--mymark-violet); --aer-primary-hover: var(--mymark-violet-hover);
+    --aer-charcoal: var(--mymark-midnight); --aer-surface: var(--mymark-canvas);
+    --color-accent-indigo: var(--mymark-violet); --color-accent-indigo-hover: var(--mymark-violet-hover);
+  }
+  body { background-color: var(--mymark-canvas); color: var(--mymark-ink); }
+  :where(button, a, input, select, textarea, [role="button"]):focus-visible { outline: 2px solid var(--mymark-violet); outline-offset: 2px; }
+}
+.dark { --aer-primary: #9A8FF0; --aer-primary-hover: #B2A9F6; --mymark-violet: #9A8FF0; --mymark-violet-hover: #B2A9F6; --mymark-violet-tint: #2C2554; }
+:where(button, [role="button"], a) { transition-property: color, background-color, border-color, box-shadow, transform; transition-duration: 160ms; transition-timing-function: cubic-bezier(.2,0,0,1); }
+@media (prefers-reduced-motion: reduce) { :where(button, [role="button"], a) { transition-duration: 0.01ms !important; } }
