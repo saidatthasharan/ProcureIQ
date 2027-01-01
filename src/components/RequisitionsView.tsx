@@ -11,7 +11,7 @@ type Requisition = {
   id: string; code: string; title: string; description: string; businessUnit: string;
   costCentre: string; currency: string; requestedBy: string; needByDate: string;
   justification: string; status: string; estimatedTotal: number; createdAt: string;
-  submittedAt?: string | null; lines: RequisitionLine[];
+  submittedAt?: string | null; rfxConversionStatus?: 'not_started' | 'converting' | 'completed' | 'failed'; rfxEventId?: string | null; rfxConvertedAt?: string | null; lines: RequisitionLine[];
   approvals?: Array<{ id: string; stageOrder: number; requiredRole: string; status: string; approverIdentity?: string | null; decidedAt?: string | null; comment?: string | null }>;
 };
 
@@ -130,6 +130,30 @@ export function RequisitionsView({ environmentScope, onNotify }: { environmentSc
     } catch (error) { onNotify(error instanceof Error ? error.message : 'Unable to record approval decision.', 'warning'); }
   };
 
+  const convertToRfx = async (row: Requisition) => {
+    if (row.status !== 'approved') {
+      onNotify('Only fully approved requisitions can be converted to an RFx event.', 'warning'); return;
+    }
+    if (isSandbox) {
+      const rfxEventId = `DEMO-RFX-${row.id}`;
+      const updated = { ...row, status: 'converted_to_rfx', rfxConversionStatus: 'completed' as const, rfxEventId, rfxConvertedAt: new Date().toISOString() };
+      setRows(current => current.map(item => item.id === row.id ? updated : item)); setSelected(updated);
+      onNotify(`Sandbox RFx ${rfxEventId} created locally with ${row.lines.length} line items. No suppliers were contacted.`, 'success'); return;
+    }
+    try {
+      const response = await fetch(`/api/requisitions/${encodeURIComponent(row.id)}/convert-to-rfx`, {
+        method: 'POST', credentials: 'include', headers: { 'x-procureiq-env': 'operational' },
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload?.error?.message || payload?.message || 'Unable to convert requisition to RFx.');
+      setRows(current => current.map(item => item.id === row.id ? payload.requisition : item));
+      setSelected(payload.requisition);
+      onNotify(`RFx ${payload.rfx.id} created from ${row.code}. Supplier invitations were not sent.`, 'success');
+    } catch (error) {
+      onNotify(error instanceof Error ? error.message : 'Unable to convert requisition to RFx.', 'warning');
+    }
+  };
+
   const submit = async (row: Requisition) => {
     if (isSandbox) {
       const updated = { ...row, status: 'in_review', approvals: [{ id: `${row.id}-AP1`, stageOrder: 1, requiredRole: 'procurement_head', status: 'pending' }, { id: `${row.id}-AP2`, stageOrder: 2, requiredRole: 'finance_controller', status: 'pending' }] };
@@ -196,7 +220,8 @@ export function RequisitionsView({ environmentScope, onNotify }: { environmentSc
             <div className="mt-4 grid grid-cols-2 gap-3 text-xs"><div><div className="text-slate-400">Business unit</div><div className="mt-1 font-medium text-slate-700">{selected.businessUnit}</div></div><div><div className="text-slate-400">Cost centre</div><div className="mt-1 font-medium text-slate-700">{selected.costCentre}</div></div><div><div className="text-slate-400">Requester</div><div className="mt-1 font-medium text-slate-700">{selected.requestedBy}</div></div><div><div className="text-slate-400">Need by</div><div className="mt-1 font-medium text-slate-700">{selected.needByDate}</div></div></div>
             <div className="mt-5 border-t border-slate-100 pt-4"><div className="text-xs font-semibold text-slate-800">Requested lines</div><div className="mt-2 space-y-2">{selected.lines.map((line, index) => <div key={line.id || index} className="rounded-lg bg-slate-50 p-3 text-xs"><div className="font-medium text-slate-800">{line.description}</div><div className="mt-1 text-slate-500">{line.quantity} {line.uom} × {money(line.estimatedUnitPrice, line.currency)}</div></div>)}</div></div>
             {selected.approvals && selected.approvals.length > 0 && <div className="mt-4 border-t border-slate-100 pt-4"><div className="text-xs font-semibold text-slate-800">Approval workflow</div><div className="mt-2 space-y-2">{selected.approvals.map(stage => <div key={stage.id} className="flex items-center justify-between rounded-lg bg-slate-50 px-3 py-2 text-xs"><div><div className="font-medium capitalize text-slate-700">{stage.requiredRole.replace(/_/g, ' ')}</div>{stage.approverIdentity && <div className="mt-0.5 text-[10px] text-slate-400">Decided by {stage.approverIdentity}</div>}</div><span className="rounded-full bg-white px-2 py-1 text-[10px] capitalize text-slate-600">{stage.status}</span></div>)}</div></div>}
-            <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-4"><div><div className="text-[10px] text-slate-400">Estimated total</div><div className="mt-1 text-lg font-semibold text-slate-900">{money(selected.estimatedTotal, selected.currency)}</div></div><div className="flex gap-2">{selected.status === 'draft' && <button onClick={() => void submit(selected)} className="inline-flex items-center gap-2 rounded-md bg-slate-900 px-3 py-2 text-xs font-medium text-white"><Send className="h-3.5 w-3.5" /> Submit</button>}{selected.status === 'in_review' && selected.approvals?.some(stage => stage.status === 'pending') && <><button onClick={() => void decideApproval(selected, 'reject')} className="rounded-md border border-rose-200 px-3 py-2 text-xs font-medium text-rose-700">Reject</button><button onClick={() => void decideApproval(selected, 'approve')} className="rounded-md bg-emerald-700 px-3 py-2 text-xs font-medium text-white">Approve current stage</button></>}</div></div>
+            {selected.rfxEventId && <div className="mt-3 rounded-lg border border-indigo-100 bg-indigo-50/50 p-3 text-xs"><div className="font-semibold text-indigo-900">Linked RFx event</div><div className="mt-1 font-mono text-indigo-700">{selected.rfxEventId}</div><div className="mt-1 text-indigo-600">Conversion status: {selected.rfxConversionStatus || 'completed'}</div></div>}
+            <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-4"><div><div className="text-[10px] text-slate-400">Estimated total</div><div className="mt-1 text-lg font-semibold text-slate-900">{money(selected.estimatedTotal, selected.currency)}</div></div><div className="flex gap-2">{selected.status === 'draft' && <button onClick={() => void submit(selected)} className="inline-flex items-center gap-2 rounded-md bg-slate-900 px-3 py-2 text-xs font-medium text-white"><Send className="h-3.5 w-3.5" /> Submit</button>}{selected.status === 'in_review' && selected.approvals?.some(stage => stage.status === 'pending') && <><button onClick={() => void decideApproval(selected, 'reject')} className="rounded-md border border-rose-200 px-3 py-2 text-xs font-medium text-rose-700">Reject</button><button onClick={() => void decideApproval(selected, 'approve')} className="rounded-md bg-emerald-700 px-3 py-2 text-xs font-medium text-white">Approve current stage</button></>}{selected.status === 'approved' && <button onClick={() => void convertToRfx(selected)} className="rounded-md bg-[#6161F5] px-3 py-2 text-xs font-semibold text-white">Convert to RFx</button>}</div></div>
           </> : <div className="flex min-h-[300px] flex-col items-center justify-center text-center"><ClipboardList className="h-8 w-8 text-slate-300" /><div className="mt-3 text-sm font-medium text-slate-700">Select a requisition</div><p className="mt-1 max-w-xs text-xs text-slate-400">Review request details, line items and lifecycle status here.</p></div>}
         </div>
       </div>
