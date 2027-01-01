@@ -107,3 +107,7 @@ MySource now has a first real provider-specific client for the existing MyResoPl
 - The service token has the least-privilege `items:read` scope and a two-minute lifetime. Provider errors are normalized without forwarding upstream response bodies.
 
 **Capability boundary:** the existing MyResoPlan adapter currently documents customers, items, sales orders, invoices/AR summary, reports and events. It does not yet expose supplier master, requisition, purchase-order, receipt or supplier-invoice operations needed for the full procurement lifecycle. MySource has not invented those endpoints. They must be added and tested in the MyResoPlan adapter as a separate approved workstream before supplier sync or PO handoff can be enabled. The MyResoPlan repository also records its POC as not production-ready; no production connection is claimed here.
+
+## MyCuRe dependency
+
+MyCuRe's existing documented ERP integration is an unmerged CRM branch and is designed for MyCuRe-to-MyResoPlan account/customer and won-opportunity sales-order flows. It is not yet a published MySource-facing supplier-management API or machine-to-machine contract. MySource therefore does not call MyCuRe's database, Firebase client SDK or internal CRM endpoints directly. A dedicated MyCuRe service API (scoped machine identity, supplier/company/contact read contract, tenant mapping, audit and rate limits) must be approved and released before this connector can move beyond its catalogue entry.
