@@ -68,6 +68,7 @@ export const REQUIRED_PHASE_F2_TABLES: readonly string[] = [
   'audit_events',
   'requisitions',
   'requisition_lines',
+  'requisition_approval_stages',
 ];
 
 function extractMatches(sql: string, regex: RegExp): string[] {
