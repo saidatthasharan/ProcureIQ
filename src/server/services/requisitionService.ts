@@ -1,0 +1,235 @@
+import { randomUUID } from 'node:crypto';
+import { ApiError } from '../middleware/errorHandler.ts';
+import { executeTenantScopedTransaction, IPostgresPool } from '../database/postgresClient.ts';
+import { RequestIsolationContext } from '../../types/sandbox.ts';
+
+export interface RequisitionLineInput {
+  itemCode?: string;
+  description: string;
+  category?: string;
+  quantity: number;
+  uom: string;
+  estimatedUnitPrice?: number;
+  currency?: string;
+  needByDate?: string;
+}
+
+export interface CreateRequisitionInput {
+  title: string;
+  description?: string;
+  businessUnit: string;
+  costCentre: string;
+  currency?: string;
+  requestedBy: string;
+  needByDate: string;
+  justification: string;
+  lines: RequisitionLineInput[];
+}
+
+export interface RequisitionRecord {
+  id: string;
+  code: string;
+  title: string;
+  description: string;
+  businessUnit: string;
+  costCentre: string;
+  currency: string;
+  requestedBy: string;
+  needByDate: string;
+  justification: string;
+  status: string;
+  estimatedTotal: number;
+  submittedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  lines: Array<RequisitionLineInput & { id: string; lineNumber: number }>;
+}
+
+function validDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+export function validateCreateRequisitionInput(input: unknown): CreateRequisitionInput {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new ApiError(400, 'REQUISITION_INVALID', 'A requisition object is required.');
+  }
+  const body = input as Record<string, unknown>;
+  const requiredText = ['title', 'businessUnit', 'costCentre', 'requestedBy', 'needByDate', 'justification'];
+  for (const key of requiredText) {
+    if (typeof body[key] !== 'string' || !(body[key] as string).trim()) {
+      throw new ApiError(400, 'REQUISITION_INVALID', `A non-empty ${key} is required.`);
+    }
+  }
+  const currency = typeof body.currency === 'string' ? body.currency.toUpperCase() : 'INR';
+  if (!/^[A-Z]{3}$/.test(currency)) throw new ApiError(400, 'REQUISITION_INVALID', 'Currency must be a three-letter ISO code.');
+  if (!validDate(body.needByDate as string)) throw new ApiError(400, 'REQUISITION_INVALID', 'needByDate must be a valid YYYY-MM-DD date.');
+  if (!Array.isArray(body.lines) || body.lines.length < 1 || body.lines.length > 200) {
+    throw new ApiError(400, 'REQUISITION_INVALID', 'A requisition must contain between 1 and 200 lines.');
+  }
+  const lines = body.lines.map((value, index) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new ApiError(400, 'REQUISITION_INVALID', `Line ${index + 1} must be an object.`);
+    }
+    const line = value as Record<string, unknown>;
+    const quantity = line.quantity;
+    const estimatedUnitPrice = line.estimatedUnitPrice === undefined ? 0 : line.estimatedUnitPrice;
+    if (typeof line.description !== 'string' || !line.description.trim() ||
+        typeof line.uom !== 'string' || !line.uom.trim() ||
+        typeof quantity !== 'number' || !Number.isFinite(quantity) || quantity <= 0 ||
+        typeof estimatedUnitPrice !== 'number' || !Number.isFinite(estimatedUnitPrice) || estimatedUnitPrice < 0) {
+      throw new ApiError(400, 'REQUISITION_INVALID', `Line ${index + 1} has invalid description, UOM, quantity or estimated price.`);
+    }
+    const lineCurrency = typeof line.currency === 'string' ? line.currency.toUpperCase() : currency;
+    if (!/^[A-Z]{3}$/.test(lineCurrency)) throw new ApiError(400, 'REQUISITION_INVALID', `Line ${index + 1} currency is invalid.`);
+    if (line.needByDate !== undefined && (typeof line.needByDate !== 'string' || !validDate(line.needByDate))) {
+      throw new ApiError(400, 'REQUISITION_INVALID', `Line ${index + 1} needByDate is invalid.`);
+    }
+    return {
+      itemCode: typeof line.itemCode === 'string' ? line.itemCode.trim() : '',
+      description: line.description.trim(),
+      category: typeof line.category === 'string' ? line.category.trim() : '',
+      quantity,
+      uom: line.uom.trim(),
+      estimatedUnitPrice,
+      currency: lineCurrency,
+      ...(typeof line.needByDate === 'string' ? { needByDate: line.needByDate } : {}),
+    };
+  });
+  return {
+    title: (body.title as string).trim(),
+    description: typeof body.description === 'string' ? body.description.trim() : '',
+    businessUnit: (body.businessUnit as string).trim(),
+    costCentre: (body.costCentre as string).trim(),
+    currency,
+    requestedBy: (body.requestedBy as string).trim(),
+    needByDate: body.needByDate as string,
+    justification: (body.justification as string).trim(),
+    lines,
+  };
+}
+
+export class RequisitionService {
+  constructor(private readonly pool: IPostgresPool, private readonly appRole = 'procureiq_app') {}
+
+  async create(ctx: RequestIsolationContext, input: CreateRequisitionInput): Promise<RequisitionRecord> {
+    if (ctx.actorRole !== 'category_buyer' && ctx.actorRole !== 'procurement_head') {
+      throw new ApiError(403, 'REQUISITION_CREATE_FORBIDDEN', 'Only a category buyer or procurement head can create requisitions.');
+    }
+    const id = `REQ-${randomUUID()}`;
+    const now = new Date().toISOString();
+    const code = `REQ-${now.slice(0, 10).replace(/-/g, '')}-${randomUUID().slice(0, 6).toUpperCase()}`;
+    const estimatedTotal = input.lines.reduce((sum, line) => sum + line.quantity * (line.estimatedUnitPrice ?? 0), 0);
+    return executeTenantScopedTransaction(this.pool, ctx, { appRole: this.appRole }, async (client) => {
+      await client.query(
+        `INSERT INTO public.requisitions
+          (id, org_id, environment_scope, requisition_code, title, description, business_unit, cost_centre, currency, requested_by, need_by_date, justification, estimated_total, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14)`,
+        [id, ctx.orgId, ctx.environmentScope, code, input.title, input.description, input.businessUnit,
+          input.costCentre, input.currency, input.requestedBy, input.needByDate, input.justification, estimatedTotal, now]
+      );
+      for (let index = 0; index < input.lines.length; index += 1) {
+        const line = input.lines[index]!;
+        await client.query(
+          `INSERT INTO public.requisition_lines
+            (id, org_id, requisition_id, line_number, item_code, description, category, quantity, uom, estimated_unit_price, currency, need_by_date)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+          [`RQL-${randomUUID()}`, ctx.orgId, id, index + 1, line.itemCode ?? '', line.description,
+            line.category ?? '', line.quantity, line.uom, line.estimatedUnitPrice ?? 0,
+            line.currency ?? input.currency, line.needByDate ?? input.needByDate]
+        );
+      }
+      await client.query(
+        `INSERT INTO public.audit_events
+          (id, org_id, environment_scope, actor_identity, role_context, category, action_title, target_entity, previous_value, new_value, reason_or_comment, is_compensating_event, created_at)
+         VALUES ($1,$2,$3,$4,$5,'INTEGRATION_EVENT','Requisition created','requisition:' || $6,'','draft',$7,FALSE,$8)`,
+        [`AUD-${randomUUID()}`, ctx.orgId, ctx.environmentScope, ctx.actorIdentity, ctx.actorRole, id, input.justification, now]
+      );
+      return this.getWithinTransaction(client, ctx.orgId, id);
+    });
+  }
+
+  async list(ctx: RequestIsolationContext, limit = 50, offset = 0): Promise<{ requisitions: RequisitionRecord[]; total: number }> {
+    const safeLimit = Math.min(Math.max(Math.trunc(limit), 1), 100);
+    const safeOffset = Math.max(Math.trunc(offset), 0);
+    return executeTenantScopedTransaction(this.pool, ctx, { appRole: this.appRole }, async (client) => {
+      const count = await client.query<{ total: number }>(
+        'SELECT COUNT(*)::int AS total FROM public.requisitions WHERE org_id=$1 AND environment_scope=$2',
+        [ctx.orgId, ctx.environmentScope]
+      );
+      const rows = await client.query<{ id: string }>(
+        'SELECT id FROM public.requisitions WHERE org_id=$1 AND environment_scope=$2 ORDER BY created_at DESC LIMIT $3 OFFSET $4',
+        [ctx.orgId, ctx.environmentScope, safeLimit, safeOffset]
+      );
+      const requisitions: RequisitionRecord[] = [];
+      for (const row of rows.rows) requisitions.push(await this.getWithinTransaction(client, ctx.orgId, row.id));
+      return { requisitions, total: Number(count.rows[0]?.total ?? 0) };
+    });
+  }
+
+  async get(ctx: RequestIsolationContext, id: string): Promise<RequisitionRecord> {
+    if (!/^[A-Za-z0-9_-]{1,100}$/.test(id)) throw new ApiError(400, 'REQUISITION_ID_INVALID', 'Requisition ID is invalid.');
+    return executeTenantScopedTransaction(this.pool, ctx, { appRole: this.appRole }, (client) => this.getWithinTransaction(client, ctx.orgId, id));
+  }
+
+  async submit(ctx: RequestIsolationContext, id: string): Promise<RequisitionRecord> {
+    if (ctx.actorRole !== 'category_buyer' && ctx.actorRole !== 'procurement_head') {
+      throw new ApiError(403, 'REQUISITION_SUBMIT_FORBIDDEN', 'Only a category buyer or procurement head can submit requisitions.');
+    }
+    return executeTenantScopedTransaction(this.pool, ctx, { appRole: this.appRole }, async (client) => {
+      const current = await client.query<{ status: string; title: string }>(
+        'SELECT status, title FROM public.requisitions WHERE id=$1 AND org_id=$2 AND environment_scope=$3 FOR UPDATE',
+        [id, ctx.orgId, ctx.environmentScope]
+      );
+      const row = current.rows[0];
+      if (!row) throw new ApiError(404, 'REQUISITION_NOT_FOUND', 'Requisition was not found in this organisation and environment.');
+      if (row.status !== 'draft') throw new ApiError(409, 'REQUISITION_STATE_CONFLICT', 'Only a draft requisition can be submitted.');
+      await client.query(
+        "UPDATE public.requisitions SET status='submitted', submitted_at=NOW(), updated_at=NOW() WHERE id=$1 AND org_id=$2",
+        [id, ctx.orgId]
+      );
+      await client.query(
+        `INSERT INTO public.audit_events
+          (id, org_id, environment_scope, actor_identity, role_context, category, action_title, target_entity, previous_value, new_value, reason_or_comment, is_compensating_event, created_at)
+         VALUES ($1,$2,$3,$4,$5,'INTEGRATION_EVENT','Requisition submitted','requisition:' || $6,'draft','submitted','Submitted for approval review.',FALSE,NOW())`,
+        [`AUD-${randomUUID()}`, ctx.orgId, ctx.environmentScope, ctx.actorIdentity, ctx.actorRole, id]
+      );
+      return this.getWithinTransaction(client, ctx.orgId, id);
+    });
+  }
+
+  private async getWithinTransaction(client: { query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<{ rows: T[] }> }, orgId: string, id: string): Promise<RequisitionRecord> {
+    const result = await client.query<{
+      id: string; requisition_code: string; title: string; description: string; business_unit: string; cost_centre: string;
+      currency: string; requested_by: string; need_by_date: string; justification: string; status: string; estimated_total: string | number;
+      submitted_at: string | null; created_at: string; updated_at: string;
+    }>(
+      'SELECT * FROM public.requisitions WHERE id=$1 AND org_id=$2 LIMIT 1',
+      [id, orgId]
+    );
+    const row = result.rows[0];
+    if (!row) throw new ApiError(404, 'REQUISITION_NOT_FOUND', 'Requisition was not found in this organisation.');
+    const lineResult = await client.query<{
+      id: string; item_code: string; description: string; category: string; quantity: string | number;
+      uom: string; estimated_unit_price: string | number; currency: string; need_by_date: string | null; line_number: number;
+    }>(
+      'SELECT id,item_code,description,category,quantity,uom,estimated_unit_price,currency,need_by_date,line_number FROM public.requisition_lines WHERE requisition_id=$1 AND org_id=$2 ORDER BY line_number',
+      [id, orgId]
+    );
+    return {
+      id: row.id, code: row.requisition_code, title: row.title, description: row.description,
+      businessUnit: row.business_unit, costCentre: row.cost_centre, currency: row.currency.trim(),
+      requestedBy: row.requested_by, needByDate: String(row.need_by_date).slice(0, 10),
+      justification: row.justification, status: row.status, estimatedTotal: Number(row.estimated_total),
+      submittedAt: row.submitted_at ? String(row.submitted_at) : null,
+      createdAt: String(row.created_at), updatedAt: String(row.updated_at),
+      lines: lineResult.rows.map((line) => ({
+        id: line.id, lineNumber: Number(line.line_number), itemCode: line.item_code,
+        description: line.description, category: line.category, quantity: Number(line.quantity),
+        uom: line.uom, estimatedUnitPrice: Number(line.estimated_unit_price),
+        currency: line.currency.trim(), ...(line.need_by_date ? { needByDate: String(line.need_by_date).slice(0,10) } : {}),
+      })),
+    };
+  }
+}
