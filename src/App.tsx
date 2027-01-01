@@ -34,6 +34,7 @@ import {
   Sun,
   Plug,
   ShieldCheck,
+  ClipboardList,
 } from 'lucide-react';
 import {
   WorkspaceId,
@@ -101,6 +102,7 @@ import { ProcurementSandboxView } from './components/ProcurementSandboxView';
 import { AiIntelligenceLabView } from './components/AiIntelligenceLabView';
 import { SettingsView } from './components/SettingsView';
 import { IntegrationControlCenter } from './components/IntegrationControlCenter';
+import { RequisitionsView } from './components/RequisitionsView';
 
 const NAV_ITEMS: {
   id: WorkspaceId;
@@ -108,6 +110,7 @@ const NAV_ITEMS: {
   icon: React.ComponentType<{ className?: string }>;
 }[] = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+  { id: 'requisitions', label: 'Requisitions', icon: ClipboardList },
   { id: 'rfx-workspace', label: 'RFx Workspace', icon: FileSpreadsheet },
   { id: 'vendor-responses', label: 'Vendor Responses', icon: Inbox },
   { id: 'document-intelligence', label: 'Document Intelligence', icon: FileSearch },
@@ -1839,6 +1842,13 @@ export default function App() {
               onNavigate={handleNavigate}
               onExtractAllVendors={handleExtractAllVendors}
               isExtractingAll={isExtractingAll}
+            />
+          )}
+
+          {activeWorkspace === 'requisitions' && (
+            <RequisitionsView
+              environmentScope={environmentScope}
+              onNotify={showToast}
             />
           )}
 
