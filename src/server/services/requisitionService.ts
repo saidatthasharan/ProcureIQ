@@ -201,7 +201,7 @@ export class RequisitionService {
          VALUES ($1,$2,$3,$4,$5,'INTEGRATION_EVENT','Requisition submitted','requisition:' || $6,'draft','submitted','Submitted for approval review.',FALSE,NOW())`,
         [`AUD-${randomUUID()}`, ctx.orgId, ctx.environmentScope, ctx.actorIdentity, ctx.actorRole, id]
       );
-      return this.getWithinTransaction(client, ctx.orgId, id);
+      return this.getWithinTransaction(client, ctx.orgId, ctx.environmentScope, id);
     });
   }
 
