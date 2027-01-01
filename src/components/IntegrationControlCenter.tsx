@@ -99,6 +99,7 @@ export const IntegrationControlCenter: React.FC<{
   const [myCuReLoading,setMyCuReLoading] = useState(false);
   const [myCuReError,setMyCuReError] = useState<string|null>(null);
   const [myCuReSelectedId,setMyCuReSelectedId] = useState<string|null>(null);
+  const [myCuReRefresh,setMyCuReRefresh] = useState(0);
 
   useEffect(()=>{
     if(mode!=='operational'||selected!=='mycure') return;
@@ -124,7 +125,7 @@ export const IntegrationControlCenter: React.FC<{
       if(!controller.signal.aborted) setMyCuReLoading(false);
     });
     return ()=>controller.abort();
-  },[mode,selected]);
+  },[mode,selected,myCuReRefresh]);
 
   const loadMyCuReSupplierDetail = async (supplierId:string)=>{
     setMyCuReSelectedId(supplierId);
@@ -253,7 +254,7 @@ export const IntegrationControlCenter: React.FC<{
               <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <div><div className="text-xs font-semibold text-slate-800">MyCuRe supplier directory</div><p className="text-[10px] text-slate-500">Read-only live lookup · tenant-scoped service API</p></div>
-                  <button disabled={myCuReLoading} onClick={()=>{setMyCuReSupplierDetail(null);setMyCuReSelectedId(null);setMode('sandbox');setMode('operational');}} className="rounded-md border border-slate-200 bg-white px-2 py-1.5 text-[10px] font-semibold text-slate-600 disabled:opacity-50"><RefreshCw className={`mr-1 inline h-3 w-3 ${myCuReLoading?'animate-spin':''}`}/>Refresh</button>
+                  <button disabled={myCuReLoading} onClick={()=>{setMyCuReSupplierDetail(null);setMyCuReSelectedId(null);setMyCuReRefresh(value=>value+1);}} className="rounded-md border border-slate-200 bg-white px-2 py-1.5 text-[10px] font-semibold text-slate-600 disabled:opacity-50"><RefreshCw className={`mr-1 inline h-3 w-3 ${myCuReLoading?'animate-spin':''}`}/>Refresh</button>
                 </div>
                 {myCuReLoading&&<p className="text-[11px] text-slate-500">Loading supplier records…</p>}
                 {myCuReError&&<div className="rounded-md border border-amber-200 bg-amber-50 p-2 text-[11px] text-amber-900">{myCuReError}</div>}
