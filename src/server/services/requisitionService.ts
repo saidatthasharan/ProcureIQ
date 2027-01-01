@@ -212,7 +212,7 @@ export class RequisitionService {
       currency: string; requested_by: string; need_by_date: string; justification: string; status: string; estimated_total: string | number;
       submitted_at: string | null; created_at: string; updated_at: string;
     }>(
-      'SELECT *, need_by_date::text AS need_by_date FROM public.requisitions WHERE id=$1 AND org_id=$2 AND environment_scope=$3 LIMIT 1',
+      'SELECT id,requisition_code,title,description,business_unit,cost_centre,currency,requested_by,need_by_date::text AS need_by_date,justification,status,estimated_total,submitted_at,created_at,updated_at FROM public.requisitions WHERE id=$1 AND org_id=$2 AND environment_scope=$3 LIMIT 1',
       [id, orgId, environmentScope]
     );
     const row = result.rows[0];
