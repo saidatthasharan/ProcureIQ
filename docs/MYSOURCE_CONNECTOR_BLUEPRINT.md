@@ -129,3 +129,8 @@ MyCuRe supplier classification is an explicit, audited workspace-admin action. A
 The service uses a dedicated HS256 service identity, audience `mymark-mycure-api`, exact `suppliers:read` scope, maximum 120-second token lifetime and operator-managed one-to-one mapping from MySource organisation ID to MyCuRe numeric tenant ID. Sandbox and AI Lab paths are blocked before outbound calls.
 
 **Not yet live:** the MyCuRe service branch has not been merged or deployed, no MyCuRe service credentials or tenant mapping have been configured, and no live handshake has been performed. The UI therefore reports credential-required rather than connected. The service API is a first integration slice, not a complete bidirectional CRM synchronisation system.
+
+
+## Deterministic three-way matching
+
+MySource now includes a deterministic three-way matching engine and an operational API that retrieves PO, receipt and invoice evidence through the MyResoPlan adapter. It compares ordered quantity, accepted receipt quantity, invoice quantity, PO rate, invoice rate and invoice amount using explicit tolerances. Missing receipt evidence or ambiguous line lineage blocks a match. It never posts invoices or triggers payment.
