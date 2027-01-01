@@ -62,7 +62,7 @@ import { getConnectorReadiness, getConnectorReadinessById } from '../integration
 import { MyResoPlanAdapterClient } from '../integrations/myResoPlanAdapterClient.ts';
 import { MyCuReSupplierClient } from '../integrations/myCuReSupplierClient.ts';
 import { IPostgresPool } from '../database/postgresClient.ts';
-import { RequisitionService, validateCreateRequisitionInput } from '../services/requisitionService.ts';
+import { RequisitionService, buildRequisitionRfxConversionInput, validateCreateRequisitionInput } from '../services/requisitionService.ts';
 import { runThreeWayMatch } from '../services/threeWayMatchService.ts';
 
 const VALID_ROLES: ProcurementRole[] = [
@@ -395,9 +395,7 @@ export function createApiRouter(
       try {
         const reservation = await requisitionService.reserveRfxConversion(ctx, requisitionId);
         const requisition = reservation.requisition;
-        if (requisition.currency !== 'INR') {
-          throw new ApiError(422, 'REQUISITION_RFX_CURRENCY_UNSUPPORTED', 'RFx conversion currently requires INR because the existing RFx engine stores INR baselines. No currency conversion has been applied.');
-        }
+        const conversionInput = buildRequisitionRfxConversionInput(requisition, reservation.rfxCode);
         const rfxId = `RFX-${reservation.rfxCode}`;
         const provenance = `[MySource requisition:${requisition.id}]`;
         let rfx;
@@ -408,24 +406,7 @@ export function createApiRouter(
           }
         } catch (lookupError) {
           if (!(lookupError instanceof ApiError) || lookupError.code !== 'RFX_NOT_FOUND') throw lookupError;
-          const created = await f2Service.createRfxEvent(ctx, {
-            code: reservation.rfxCode,
-            title: requisition.title,
-            commercialTerms: {
-              rfqTitle: requisition.title,
-              scopeSummary: `${provenance} Source requisition ${requisition.code}. Justification: ${requisition.justification}`,
-            },
-            lineItems: requisition.lines.map((line, index) => ({
-              id: `MS-${requisition.id.replace(/[^A-Za-z0-9]/g, '').slice(-18)}-${String(index + 1).padStart(3, '0')}`,
-              code: line.itemCode || `${requisition.code}-L${String(index + 1).padStart(3, '0')}`,
-              description: line.description,
-              category: line.category || 'General Procurement',
-              technicalSpec: line.description,
-              quantity: line.quantity,
-              standardUom: line.uom,
-              baselineUnitPriceInr: line.estimatedUnitPrice ?? 0,
-            })),
-          });
+          const created = await f2Service.createRfxEvent(ctx, conversionInput);
           rfx = created.rfx;
         }
         if (rfx.lineItems.length !== requisition.lines.length) {
