@@ -1659,7 +1659,7 @@ describe('Phase F.1 Reconciliation & Phase F.2 — Relational Schema Migrations,
     }
   });
 
-  it('2. Verifies Phase F.2 forward-only SQL migrations cover all 28 required tables, 28 RLS-enabled tables, append-only audit trigger, and private storage bucket', async () => {
+  it('2. Verifies Phase F.2 forward-only SQL migrations cover all 29 required tables, 29 RLS-enabled tables, append-only audit trigger, and private storage bucket', async () => {
     const env = loadAndValidateEnv({ NODE_ENV: 'test' });
     const { app } = createApiApp({ env });
     const srv = http.createServer(app);
@@ -1682,10 +1682,10 @@ describe('Phase F.1 Reconciliation & Phase F.2 — Relational Schema Migrations,
       };
 
       assert.equal(report.valid, true);
-      assert.equal(report.migrationsCount, 3);
-      assert.equal(report.totalTablesDefined, 28);
+      assert.equal(report.migrationsCount, 4);
+      assert.equal(report.totalTablesDefined, 29);
       assert.deepEqual(report.missingDomainTables, []);
-      assert.equal(report.totalRlsTablesProtected, 28);
+      assert.equal(report.totalRlsTablesProtected, 29);
       assert.ok(report.totalPoliciesDefined >= 20);
       assert.ok(report.totalIndexesDefined >= 10);
       assert.equal(report.appendOnlyAuditTriggerPresent, true);
@@ -3014,7 +3014,7 @@ describe('Phase F.3 Stage 1 & Stage 2 — Provider-Neutral PostgreSQL Configurat
         'postgresql://procureiq_user:pass@procureiq-dev.db.ap-south-1.nhost.run:5432/procureiq_dev',
     });
 
-    // State 2: Pool reachable (SELECT 1 succeeds), but only 10 of 28 Phase F.2 tables exist
+    // State 2: Pool reachable (SELECT 1 succeeds), but only 10 of 29 Phase F.2 tables exist
     const partialSchemaPool = new StatefulMockPostgresPool({
       deployedTables: REQUIRED_PHASE_F2_TABLES.slice(0, 10),
     });
@@ -3031,7 +3031,7 @@ describe('Phase F.3 Stage 1 & Stage 2 — Provider-Neutral PostgreSQL Configurat
     assert.equal(h2.readWriteVerified, false);
     assert.equal(h2.persistentStorageActive, false);
 
-    // State 3: All 28 tables exist in information_schema.tables, but PostgresPhaseF2RepositoryRegistry is not bound
+    // State 3: All 29 tables exist in information_schema.tables, but PostgresPhaseF2RepositoryRegistry is not bound
     const fullSchemaPool = new StatefulMockPostgresPool({
       deployedTables: REQUIRED_PHASE_F2_TABLES,
     });
@@ -3044,11 +3044,11 @@ describe('Phase F.3 Stage 1 & Stage 2 — Provider-Neutral PostgreSQL Configurat
     assert.equal(h3.status, 'SCHEMA_VERIFIED_READ_WRITE_UNVERIFIED');
     assert.equal(h3.endpointReachable, true);
     assert.equal(h3.schemaVerified, true);
-    assert.equal(h3.verifiedTablesCount, 28);
+    assert.equal(h3.verifiedTablesCount, 29);
     assert.equal(h3.readWriteVerified, false);
     assert.equal(h3.persistentStorageActive, false);
 
-    // State 4: All 28 tables exist, PostgresPhaseF2RepositoryRegistry is bound, and live transactional non-superuser probe passes
+    // State 4: All 29 tables exist, PostgresPhaseF2RepositoryRegistry is bound, and live transactional non-superuser probe passes
     const state4Adapter = new SupabasePostgresAdapter(nhostEnv, {
       pgPool: fullSchemaPool,
       postgresRepositoryBound: true,
@@ -3060,7 +3060,7 @@ describe('Phase F.3 Stage 1 & Stage 2 — Provider-Neutral PostgreSQL Configurat
     assert.equal(h4.mode, 'nhost_postgres_direct');
     assert.equal(h4.endpointReachable, true);
     assert.equal(h4.schemaVerified, true);
-    assert.equal(h4.verifiedTablesCount, 28);
+    assert.equal(h4.verifiedTablesCount, 29);
     assert.equal(h4.readWriteVerified, true);
     assert.equal(h4.postgresRepositoryBound, true);
     assert.equal(h4.persistentStorageActive, true);
@@ -4913,7 +4913,7 @@ describe('Suite 12 — Phase F.3 Nhost Backend Integration (Subdomain ywwvkivogf
       );
       assert.equal(
         body.healthChecks.migrationSchemaVerification.verifiedTablesCount,
-        28
+        29
       );
       assert.equal(
         body.healthChecks.transactionalReadWriteVerification.status,
