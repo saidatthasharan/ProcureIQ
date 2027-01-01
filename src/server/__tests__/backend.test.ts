@@ -1625,7 +1625,7 @@ describe('Phase F.1 Reconciliation & Phase F.2 — Relational Schema Migrations,
     }
   });
 
-  it('2. Verifies Phase F.2 forward-only SQL migrations cover all 26 required tables, 26 RLS-enabled tables, append-only audit trigger, and private storage bucket', async () => {
+  it('2. Verifies Phase F.2 forward-only SQL migrations cover all 28 required tables, 28 RLS-enabled tables, append-only audit trigger, and private storage bucket', async () => {
     const env = loadAndValidateEnv({ NODE_ENV: 'test' });
     const { app } = createApiApp({ env });
     const srv = http.createServer(app);
@@ -1649,9 +1649,9 @@ describe('Phase F.1 Reconciliation & Phase F.2 — Relational Schema Migrations,
 
       assert.equal(report.valid, true);
       assert.equal(report.migrationsCount, 2);
-      assert.equal(report.totalTablesDefined, 26);
+      assert.equal(report.totalTablesDefined, 28);
       assert.deepEqual(report.missingDomainTables, []);
-      assert.equal(report.totalRlsTablesProtected, 26);
+      assert.equal(report.totalRlsTablesProtected, 28);
       assert.ok(report.totalPoliciesDefined >= 20);
       assert.ok(report.totalIndexesDefined >= 10);
       assert.equal(report.appendOnlyAuditTriggerPresent, true);
