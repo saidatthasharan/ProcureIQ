@@ -232,7 +232,7 @@ export class MyResoPlanAdapterClient {
   ): Promise<T> {
     this.assertOperationalContext(context);
     const tenantId = this.resolveTenant(context.orgId);
-    if (!/^[^<>/]{1,140}$/.test(id) || /[\\x00-\\x1f]/.test(id)) {
+    if (!/^[^<>/]{1,140}$/.test(id) || /[\x00-\x1f]/.test(id)) {
       throw new ApiError(400, 'MYRESOPLAN_DOCUMENT_ID_INVALID', `MyResoPlan ${label} ID is invalid.`);
     }
     const response = await this.request(new URL(`${path}/${encodeURIComponent(id)}`, this.#baseUrl), this.serviceToken(tenantId, context.actorIdentity, scope));
