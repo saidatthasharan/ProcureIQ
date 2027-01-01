@@ -60,6 +60,7 @@ import {
 import { RagRetrievalMode } from '../../types/ragLab.ts';
 import { getConnectorReadiness, getConnectorReadinessById } from '../integrations/connectorRegistry.ts';
 import { MyResoPlanAdapterClient } from '../integrations/myResoPlanAdapterClient.ts';
+import { MyCuReSupplierClient } from '../integrations/myCuReSupplierClient.ts';
 
 const VALID_ROLES: ProcurementRole[] = [
   'category_buyer',
@@ -1391,6 +1392,43 @@ export function createApiRouter(
       next(err);
     }
   });
+
+  router.get(
+    '/integrations/mycure/suppliers',
+    validateRequest({ source: 'query', allowedKeys: ['search', 'limit', 'offset'] }),
+    async (req, res, next) => {
+      try {
+        const ctx = req.isolationContext;
+        if (!ctx) throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+        if (ctx.environmentScope !== 'operational') throw new ApiError(403, 'MYCURE_LIVE_READ_BLOCKED', 'Live MyCuRe reads are disabled outside the operational environment.');
+        const client = MyCuReSupplierClient.fromEnvironment();
+        const page = await client.listSuppliers({
+          orgId: ctx.orgId, environmentScope: ctx.environmentScope, actorIdentity: ctx.actorIdentity,
+        }, {
+          search: typeof req.query.search === 'string' ? req.query.search : undefined,
+          limit: req.query.limit === undefined ? 25 : Number(req.query.limit),
+          offset: req.query.offset === undefined ? 0 : Number(req.query.offset),
+        });
+        res.status(200).json({ provider: 'mycure', source: 'live_service', ...page });
+      } catch (err) { next(err); }
+    }
+  );
+
+  router.get(
+    '/integrations/mycure/suppliers/:supplierId',
+    async (req, res, next) => {
+      try {
+        const ctx = req.isolationContext;
+        if (!ctx) throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+        if (ctx.environmentScope !== 'operational') throw new ApiError(403, 'MYCURE_LIVE_READ_BLOCKED', 'Live MyCuRe reads are disabled outside the operational environment.');
+        const client = MyCuReSupplierClient.fromEnvironment();
+        const supplier = await client.getSupplier({
+          orgId: ctx.orgId, environmentScope: ctx.environmentScope, actorIdentity: ctx.actorIdentity,
+        }, req.params.supplierId ?? '');
+        res.status(200).json({ provider: 'mycure', source: 'live_service', supplier });
+      } catch (err) { next(err); }
+    }
+  );
 
   router.get(
     '/integrations/myresoplan/items',
