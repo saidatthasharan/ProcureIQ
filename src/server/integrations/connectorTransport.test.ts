@@ -56,7 +56,7 @@ describe('MySource secure connector transport', () => {
     );
   });
 
-  it('requires HTTPS for provider base URLs and confines request paths to that origin', () => {
+  it('requires HTTPS for provider base URLs and confines request paths to that origin', async () => {
     assert.throws(
       () => new ConnectorHttpTransport('http://erp.example.test/api'),
       (error: unknown) => error instanceof ApiError && error.code === 'CONNECTOR_BASE_URL_INSECURE',
