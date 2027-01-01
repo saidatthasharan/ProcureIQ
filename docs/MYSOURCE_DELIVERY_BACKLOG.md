@@ -16,7 +16,7 @@ This backlog converts the MySource standalone-product decision into implementati
 
 | ID | Capability | Deliverable | Exit criteria |
 |---|---|---|---|
-| MS-010 | Requisition intake | Draft/save/submit requisition and line items | Required fields, attachments and state transitions validated |
+| MS-010 | Requisition intake | **Foundation implemented:** persistent draft creation, list/detail and draft-to-submitted API; interactive sandbox/operational workspace; tenant/environment-scoped migration | Initial validation and API slice present; attachment support and multi-line UI are follow-on work |
 | MS-011 | Requisition approvals | Configurable sequential policy and role checks | Server-authorised approval, fingerprint and invalidation tests |
 | MS-012 | RFx creation | Convert approved requisition to RFQ/RFP/RFI | Source requisition and line provenance retained |
 | MS-013 | Supplier selection | Supplier shortlist, eligibility and invitation queue | No external invitation without explicit connector enablement |
