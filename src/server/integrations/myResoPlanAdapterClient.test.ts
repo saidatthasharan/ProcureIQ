@@ -98,7 +98,7 @@ describe('MySource MyResoPlan adapter client', () => {
   });
 });
 
-test("supplier catalogue read uses the suppliers:read scope and tenant-bound adapter", async () => {
+it("supplier catalogue read uses the suppliers:read scope and tenant-bound adapter", async () => {
   let token = '';
   const fetchMock = (async (_input: RequestInfo | URL, init?: RequestInit) => {
     token = new Headers(init?.headers).get('authorization') ?? '';
@@ -115,7 +115,7 @@ test("supplier catalogue read uses the suppliers:read scope and tenant-bound ada
   assert.equal(claims.tenant_id, 'tenant-a');
 });
 
-test("draft purchase-order handoff uses purchase-orders:write and a stable idempotency key", async () => {
+it("draft purchase-order handoff uses purchase-orders:write and a stable idempotency key", async () => {
   let token = '';
   let idempotency = '';
   let body = '';
@@ -141,7 +141,7 @@ test("draft purchase-order handoff uses purchase-orders:write and a stable idemp
   assert.equal(decodeToken(token.replace(/^Bearer /, '')).payload.scope, 'purchase-orders:write');
 });
 
-test("draft purchase-order handoff is blocked in sandbox before any outbound request", async () => {
+it("draft purchase-order handoff is blocked in sandbox before any outbound request", async () => {
   let calls = 0;
   const fetchMock = (async () => { calls += 1; return new Response('{}'); }) as typeof fetch;
   const client = new MyResoPlanAdapterClient(config, fetchMock);
