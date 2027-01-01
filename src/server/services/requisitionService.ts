@@ -43,6 +43,7 @@ export interface RequisitionRecord {
   createdAt: string;
   updatedAt: string;
   lines: Array<RequisitionLineInput & { id: string; lineNumber: number }>;
+  approvals: Array<{ id: string; stageOrder: number; requiredRole: string; status: string; approverIdentity: string | null; decidedAt: string | null; comment: string | null }>;
 }
 
 function validDate(value: string): boolean {
@@ -124,10 +125,10 @@ export class RequisitionService {
     return executeTenantScopedTransaction(this.pool, ctx, { appRole: this.appRole }, async (client) => {
       await client.query(
         `INSERT INTO public.requisitions
-          (id, org_id, environment_scope, requisition_code, title, description, business_unit, cost_centre, currency, requested_by, need_by_date, justification, estimated_total, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14)`,
+          (id, org_id, environment_scope, requisition_code, title, description, business_unit, cost_centre, currency, requested_by, requester_identity, need_by_date, justification, estimated_total, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15)`,
         [id, ctx.orgId, ctx.environmentScope, code, input.title, input.description, input.businessUnit,
-          input.costCentre, input.currency, input.requestedBy, input.needByDate, input.justification, 0, now]
+          input.costCentre, input.currency, input.requestedBy, ctx.actorIdentity, input.needByDate, input.justification, 0, now]
       );
       for (let index = 0; index < input.lines.length; index += 1) {
         const line = input.lines[index]!;
@@ -193,14 +194,74 @@ export class RequisitionService {
       if (!row) throw new ApiError(404, 'REQUISITION_NOT_FOUND', 'Requisition was not found in this organisation and environment.');
       if (row.status !== 'draft') throw new ApiError(409, 'REQUISITION_STATE_CONFLICT', 'Only a draft requisition can be submitted.');
       await client.query(
-        "UPDATE public.requisitions SET status='submitted', submitted_at=NOW(), updated_at=NOW() WHERE id=$1 AND org_id=$2",
-        [id, ctx.orgId]
+        "UPDATE public.requisitions SET status='in_review', submitted_at=NOW(), updated_at=NOW() WHERE id=$1 AND org_id=$2 AND environment_scope=$3",
+        [id, ctx.orgId, ctx.environmentScope]
       );
+      const policy = [
+        { stageOrder: 1, requiredRole: 'procurement_head' },
+        { stageOrder: 2, requiredRole: 'finance_controller' },
+      ];
+      for (const stage of policy) {
+        await client.query(
+          `INSERT INTO public.requisition_approval_stages
+            (id, org_id, environment_scope, requisition_id, stage_order, required_role, status)
+           VALUES ($1,$2,$3,$4,$5,$6,'pending')`,
+          [`RQA-${randomUUID()}`, ctx.orgId, ctx.environmentScope, id, stage.stageOrder, stage.requiredRole]
+        );
+      }
       await client.query(
         `INSERT INTO public.audit_events
           (id, org_id, environment_scope, actor_identity, role_context, category, action_title, target_entity, previous_value, new_value, reason_or_comment, is_compensating_event, created_at)
-         VALUES ($1,$2,$3,$4,$5,'INTEGRATION_EVENT','Requisition submitted','requisition:' || $6,'draft','submitted','Submitted for approval review.',FALSE,NOW())`,
+         VALUES ($1,$2,$3,$4,$5,'INTEGRATION_EVENT','Requisition submitted for approval','requisition:' || $6,'draft','in_review','Sequential approval workflow initiated.',FALSE,NOW())`,
         [`AUD-${randomUUID()}`, ctx.orgId, ctx.environmentScope, ctx.actorIdentity, ctx.actorRole, id]
+      );
+      return this.getWithinTransaction(client, ctx.orgId, ctx.environmentScope, id);
+    });
+  }
+
+
+  async decideApproval(ctx: RequestIsolationContext, id: string, decision: 'approve' | 'reject', comment = ''): Promise<RequisitionRecord> {
+    if (ctx.actorRole !== 'procurement_head' && ctx.actorRole !== 'finance_controller') {
+      throw new ApiError(403, 'REQUISITION_APPROVAL_ROLE_FORBIDDEN', 'Only the assigned procurement or finance approver can decide this stage.');
+    }
+    if (comment.length > 2000) throw new ApiError(400, 'REQUISITION_APPROVAL_COMMENT_INVALID', 'Approval comments must be 2,000 characters or fewer.');
+    return executeTenantScopedTransaction(this.pool, ctx, { appRole: this.appRole }, async (client) => {
+      const current = await client.query<{ status: string; requester_identity: string | null }>(
+        'SELECT status,requester_identity FROM public.requisitions WHERE id=$1 AND org_id=$2 AND environment_scope=$3 FOR UPDATE',
+        [id, ctx.orgId, ctx.environmentScope]
+      );
+      const requisition = current.rows[0];
+      if (!requisition) throw new ApiError(404, 'REQUISITION_NOT_FOUND', 'Requisition was not found in this organisation and environment.');
+      if (requisition.status !== 'in_review') throw new ApiError(409, 'REQUISITION_NOT_IN_REVIEW', 'Only requisitions in review can receive approval decisions.');
+      if (!requisition.requester_identity) throw new ApiError(409, 'REQUISITION_REQUESTER_IDENTITY_MISSING', 'This legacy requisition has no verified requester identity and cannot enter approval.');
+      if (requisition.requester_identity === ctx.actorIdentity) throw new ApiError(403, 'REQUISITION_SELF_APPROVAL_BLOCKED', 'The requisition requester cannot approve their own requisition.');
+      const pending = await client.query<{ id: string; stage_order: number; required_role: string }>(
+        "SELECT id,stage_order,required_role FROM public.requisition_approval_stages WHERE requisition_id=$1 AND org_id=$2 AND environment_scope=$3 AND status='pending' ORDER BY stage_order LIMIT 1 FOR UPDATE",
+        [id, ctx.orgId, ctx.environmentScope]
+      );
+      const stage = pending.rows[0];
+      if (!stage) throw new ApiError(409, 'REQUISITION_APPROVAL_COMPLETE', 'No pending approval stage remains.');
+      if (stage.required_role !== ctx.actorRole) throw new ApiError(403, 'REQUISITION_APPROVER_ROLE_MISMATCH', `The next approval stage requires the ${stage.required_role} role.`);
+      const stageStatus = decision === 'approve' ? 'approved' : 'rejected';
+      await client.query(
+        'UPDATE public.requisition_approval_stages SET status=$1,approver_identity=$2,decided_at=NOW(),comment=$3 WHERE id=$4 AND org_id=$5 AND environment_scope=$6',
+        [stageStatus, ctx.actorIdentity, comment.trim(), stage.id, ctx.orgId, ctx.environmentScope]
+      );
+      let nextStatus = decision === 'reject' ? 'rejected' : 'in_review';
+      if (decision === 'approve') {
+        const remaining = await client.query<{ count: number }>(
+          "SELECT COUNT(*)::int AS count FROM public.requisition_approval_stages WHERE requisition_id=$1 AND org_id=$2 AND environment_scope=$3 AND status='pending'",
+          [id, ctx.orgId, ctx.environmentScope]
+        );
+        if (Number(remaining.rows[0]?.count ?? 0) === 0) nextStatus = 'approved';
+      }
+      await client.query('UPDATE public.requisitions SET status=$1,updated_at=NOW() WHERE id=$2 AND org_id=$3 AND environment_scope=$4', [nextStatus, id, ctx.orgId, ctx.environmentScope]);
+      await client.query(
+        `INSERT INTO public.audit_events
+          (id,org_id,environment_scope,actor_identity,role_context,category,action_title,target_entity,previous_value,new_value,reason_or_comment,is_compensating_event,created_at)
+         VALUES ($1,$2,$3,$4,$5,'INTEGRATION_EVENT',$6,'requisition:' || $7,$8,$9,$10,FALSE,NOW())`,
+        [`AUD-${randomUUID()}`, ctx.orgId, ctx.environmentScope, ctx.actorIdentity, ctx.actorRole,
+          decision === 'approve' ? 'Requisition approval recorded' : 'Requisition rejected', id, 'in_review', nextStatus, comment.trim()]
       );
       return this.getWithinTransaction(client, ctx.orgId, ctx.environmentScope, id);
     });
@@ -231,6 +292,10 @@ export class RequisitionService {
       justification: row.justification, status: row.status, estimatedTotal: Number(row.estimated_total),
       submittedAt: row.submitted_at ? String(row.submitted_at) : null,
       createdAt: String(row.created_at), updatedAt: String(row.updated_at),
+      approvals: (await client.query<{ id: string; stage_order: number; required_role: string; status: string; approver_identity: string | null; decided_at: string | null; comment: string | null }>(
+        'SELECT id,stage_order,required_role,status,approver_identity,decided_at,comment FROM public.requisition_approval_stages WHERE requisition_id=$1 AND org_id=$2 AND environment_scope=$3 ORDER BY stage_order',
+        [id, orgId, environmentScope]
+      )).rows.map((stage) => ({ id: stage.id, stageOrder: Number(stage.stage_order), requiredRole: stage.required_role, status: stage.status, approverIdentity: stage.approver_identity, decidedAt: stage.decided_at, comment: stage.comment })),
       lines: lineResult.rows.map((line) => ({
         id: line.id, lineNumber: Number(line.line_number), itemCode: line.item_code,
         description: line.description, category: line.category, quantity: Number(line.quantity),
