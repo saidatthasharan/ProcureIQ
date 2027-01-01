@@ -380,6 +380,71 @@ export function createApiRouter(
         } catch (err) { next(err); }
       }
     );
+
+    router.post('/requisitions/:requisitionId/convert-to-rfx', async (req, res, next) => {
+      const ctx = req.isolationContext;
+      const requisitionId = req.params.requisitionId ?? '';
+      if (!ctx) {
+        next(new ApiError(401, 'REQUISITION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.'));
+        return;
+      }
+      if (!f2Service) {
+        next(new ApiError(503, 'RFX_SERVICE_UNAVAILABLE', 'The RFx procurement service is not initialized.'));
+        return;
+      }
+      try {
+        const reservation = await requisitionService.reserveRfxConversion(ctx, requisitionId);
+        const requisition = reservation.requisition;
+        if (requisition.currency !== 'INR') {
+          throw new ApiError(422, 'REQUISITION_RFX_CURRENCY_UNSUPPORTED', 'RFx conversion currently requires INR because the existing RFx engine stores INR baselines. No currency conversion has been applied.');
+        }
+        const rfxId = `RFX-${reservation.rfxCode}`;
+        const provenance = `[MySource requisition:${requisition.id}]`;
+        let rfx;
+        try {
+          rfx = await f2Service.getRfxEventOrThrow(ctx, rfxId);
+          if (rfx.code !== reservation.rfxCode || !rfx.commercialTerms.scopeSummary.includes(provenance)) {
+            throw new ApiError(409, 'REQUISITION_RFX_IDENTITY_COLLISION', 'The deterministic RFx identifier is already used by an event without matching requisition provenance.');
+          }
+        } catch (lookupError) {
+          if (!(lookupError instanceof ApiError) || lookupError.code !== 'RFX_NOT_FOUND') throw lookupError;
+          const created = await f2Service.createRfxEvent(ctx, {
+            code: reservation.rfxCode,
+            title: requisition.title,
+            commercialTerms: {
+              rfqTitle: requisition.title,
+              scopeSummary: `${provenance} Source requisition ${requisition.code}. Justification: ${requisition.justification}`,
+            },
+            lineItems: requisition.lines.map((line, index) => ({
+              id: `MS-${requisition.id.replace(/[^A-Za-z0-9]/g, '').slice(-18)}-${String(index + 1).padStart(3, '0')}`,
+              code: line.itemCode || `${requisition.code}-L${String(index + 1).padStart(3, '0')}`,
+              description: line.description,
+              category: line.category || 'General Procurement',
+              technicalSpec: line.description,
+              quantity: line.quantity,
+              standardUom: line.uom,
+              baselineUnitPriceInr: line.estimatedUnitPrice ?? 0,
+            })),
+          });
+          rfx = created.rfx;
+        }
+        if (rfx.lineItems.length !== requisition.lines.length) {
+          throw new ApiError(409, 'REQUISITION_RFX_LINEAGE_MISMATCH', 'The existing RFx does not contain the expected requisition line count.');
+        }
+        const updated = await requisitionService.completeRfxConversion(ctx, requisitionId, rfx.id);
+        res.status(reservation.alreadyCompleted ? 200 : 201).json({
+          requisition: updated,
+          rfx,
+          sourceRequisitionId: requisition.id,
+          supplierInvitationsCreated: 0,
+          supplierInvitationsSent: false,
+          idempotentReplay: reservation.alreadyCompleted,
+        });
+      } catch (err) {
+        await requisitionService.failRfxConversion(ctx, requisitionId).catch(() => undefined);
+        next(err);
+      }
+    });
   }
 
   // Release 2 — Six Logical Storage Boundaries Telemetry & Isolation Summary
