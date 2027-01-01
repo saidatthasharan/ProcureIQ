@@ -323,6 +323,9 @@ export class RequisitionService {
       if (row.rfx_event_id !== rfxEventId || !['converting','completed'].includes(row.rfx_conversion_status)) {
         throw new ApiError(409, 'REQUISITION_RFX_CONVERSION_STATE_CONFLICT', 'The RFx identity does not match the reserved conversion.');
       }
+      if (row.rfx_conversion_status === 'completed') {
+        return this.getWithinTransaction(client, ctx.orgId, ctx.environmentScope, id);
+      }
       await client.query(
         "UPDATE public.requisitions SET status='converted_to_rfx',rfx_conversion_status='completed',rfx_converted_at=COALESCE(rfx_converted_at,NOW()),updated_at=NOW() WHERE id=$1 AND org_id=$2 AND environment_scope=$3",
         [id, ctx.orgId, ctx.environmentScope]
