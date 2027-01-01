@@ -85,3 +85,14 @@ Sandbox records are synthetic, persistent only within the sandbox store, labelle
 5. Validate each connector against a dedicated vendor sandbox account and record scopes and test evidence.
 6. Run a complete synthetic sourcing journey and verify award fingerprint, sequential approvals and outbox idempotency.
 7. Security review, legal/vendor API review, operational runbook and explicit go-live approval.
+
+## Implemented connector runtime primitives (Phase 1)
+
+The feature branch now contains:
+- A typed connector registry for the initial MyMark, ERP, procurement, finance, CRM and collaboration provider catalogue.
+- A tenant-context-scoped connector readiness API and sandbox-only local simulation endpoint.
+- An OAuth 2.0 client-credentials helper with HTTPS-only token endpoints, bounded token lifetime, in-memory token caching, explicit cache clearing and redacted errors.
+- A shared HTTPS connector transport that rejects redirects, confines requests to the configured provider origin/base path, rejects obvious local hosts, applies request timeouts and never logs or returns bearer credentials.
+- Unit coverage for registry readiness, placeholder detection, token caching, error redaction and URL/path confinement.
+
+These are reusable runtime primitives, not completed vendor integrations. No provider-specific token endpoint, resource endpoint, schema mapping, webhook signature validation, tenant consent or external sandbox handshake has been asserted as working. Provider adapters must be implemented and contract-tested individually against their official API specifications and customer/vendor sandbox tenants. Until then, the only available connector test remains a local simulation and outbound writes remain disabled.
