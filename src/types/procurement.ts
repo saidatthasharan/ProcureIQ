@@ -10,7 +10,8 @@ export type WorkspaceId =
   | 'reports-exports'
   | 'procurement-sandbox'
   | 'ai-intelligence-lab'
-  | 'settings';
+  | 'settings'
+  | 'integrations';
 
 export type PackagingCategory =
   | '5-Ply Corrugated Boxes'

@@ -32,6 +32,7 @@ import {
   Cpu,
   Moon,
   Sun,
+  Plug,
 } from 'lucide-react';
 import {
   WorkspaceId,
@@ -98,6 +99,7 @@ import { ReportsExportsView } from './components/ReportsExportsView';
 import { ProcurementSandboxView } from './components/ProcurementSandboxView';
 import { AiIntelligenceLabView } from './components/AiIntelligenceLabView';
 import { SettingsView } from './components/SettingsView';
+import { IntegrationControlCenter } from './components/IntegrationControlCenter';
 
 const NAV_ITEMS: {
   id: WorkspaceId;
@@ -116,6 +118,7 @@ const NAV_ITEMS: {
   { id: 'procurement-sandbox', label: 'Procurement Sandbox', icon: FlaskConical },
   { id: 'ai-intelligence-lab', label: 'AI Intelligence Lab', icon: Cpu },
   { id: 'settings', label: 'Settings', icon: Settings },
+  { id: 'integrations', label: 'Integrations', icon: Plug },
 ];
 
 const ROLE_ACTOR_IDENTITY: Record<ProcurementRole, string> = {
@@ -1534,7 +1537,7 @@ export default function App() {
                 onClick={() => handleNavigate('overview')}
                 className="hover:text-[#18181B] transition-colors cursor-pointer font-medium"
               >
-                MyMark ProcureIQ
+                MySource by MyMark
               </button>
               <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               <select
@@ -2327,7 +2330,7 @@ export default function App() {
           <div className="bg-white rounded-lg border border-slate-200 max-w-2xl w-full p-6 space-y-4 shadow-xl">
             <div className="flex items-center justify-between border-b border-slate-200 pb-3">
               <h3 className="text-sm font-semibold text-[#18181B]">
-                ProcureIQ — Enterprise Procurement Intelligence Walkthrough
+                MySource — Procurement Intelligence Walkthrough
               </h3>
               <button
                 onClick={() => setShowHelpModal(false)}

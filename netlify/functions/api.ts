@@ -1,4 +1,3 @@
-import type { Handler, HandlerEvent, HandlerContext } from '@netlify/functions';
 import serverless from 'serverless-http';
 import { createApiApp } from '../../src/server/app.ts';
 
@@ -12,7 +11,7 @@ async function getHandler() {
   return cachedHandler;
 }
 
-export const handler: Handler = async (event: HandlerEvent, context: HandlerContext) => {
+export const handler = async (event: any, context: any) => {
   try {
     const run = await getHandler();
     return await run(event as any, context as any);
