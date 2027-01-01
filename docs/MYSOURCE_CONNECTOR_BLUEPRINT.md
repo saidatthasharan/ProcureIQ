@@ -112,3 +112,19 @@ MySource now has a provider-specific client for the MyResoPlan ERP adapter:
 ## MyCuRe dependency
 
 MyCuRe's existing documented ERP integration is an unmerged CRM branch and is designed for MyCuRe-to-MyResoPlan account/customer and won-opportunity sales-order flows. It is not yet a published MySource-facing supplier-management API or machine-to-machine contract. MySource therefore does not call MyCuRe's database, Firebase client SDK or internal CRM endpoints directly. A dedicated MyCuRe service API (scoped machine identity, supplier/company/contact read contract, tenant mapping, audit and rate limits) must be approved and released before this connector can move beyond its catalogue entry.
+
+## MyCuRe supplier directory connector (implemented service slice)
+
+MySource now has a read-only MyCuRe client and API routes:
+- `GET /api/integrations/mycure/suppliers?search=&limit=&offset=`
+- `GET /api/integrations/mycure/suppliers/:supplierId`
+
+MyCuRe exposes the matching service API at:
+- `GET /api/integrations/mysource/v1/suppliers?search=&limit=&offset=`
+- `GET /api/integrations/mysource/v1/suppliers/:id`
+
+MyCuRe supplier classification is an explicit, audited workspace-admin action. An account is included only after an admin sets its relationship type to `supplier` using `PATCH /api/v1/accounts/:id/relationship-type`. The integration reads only supplier accounts and their active contact directory. It cannot create, update or delete CRM data.
+
+The service uses a dedicated HS256 service identity, audience `mymark-mycure-api`, exact `suppliers:read` scope, maximum 120-second token lifetime and operator-managed one-to-one mapping from MySource organisation ID to MyCuRe numeric tenant ID. Sandbox and AI Lab paths are blocked before outbound calls.
+
+**Not yet live:** the MyCuRe service branch has not been merged or deployed, no MyCuRe service credentials or tenant mapping have been configured, and no live handshake has been performed. The UI therefore reports credential-required rather than connected. The service API is a first integration slice, not a complete bidirectional CRM synchronisation system.
