@@ -1554,6 +1554,74 @@ export function createApiRouter(
     }
   );
 
+  router.get(
+    '/integrations/myresoplan/purchase-receipts',
+    validateRequest({ source: 'query', allowedKeys: ['supplierId', 'limit', 'offset'] }),
+    async (req, res, next) => {
+      try {
+        const ctx = req.isolationContext;
+        if (!ctx) throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+        if (ctx.environmentScope !== 'operational') throw new ApiError(403, 'MYRESOPLAN_LIVE_READ_BLOCKED', 'Live MyResoPlan reads are disabled outside the operational environment.');
+        const client = MyResoPlanAdapterClient.fromEnvironment();
+        const page = await client.listPurchaseReceipts({
+          orgId: ctx.orgId, environmentScope: ctx.environmentScope, actorIdentity: ctx.actorIdentity,
+        }, {
+          supplierId: typeof req.query.supplierId === 'string' ? req.query.supplierId : undefined,
+          limit: req.query.limit === undefined ? 20 : Number(req.query.limit),
+          offset: req.query.offset === undefined ? 0 : Number(req.query.offset),
+        });
+        res.status(200).json({ provider: 'myresoplan', source: 'live_adapter', ...page });
+      } catch (err) { next(err); }
+    }
+  );
+
+  router.get('/integrations/myresoplan/purchase-receipts/:receiptId', async (req, res, next) => {
+    try {
+      const ctx = req.isolationContext;
+      if (!ctx) throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+      if (ctx.environmentScope !== 'operational') throw new ApiError(403, 'MYRESOPLAN_LIVE_READ_BLOCKED', 'Live MyResoPlan reads are disabled outside the operational environment.');
+      const client = MyResoPlanAdapterClient.fromEnvironment();
+      const receipt = await client.getPurchaseReceipt({
+        orgId: ctx.orgId, environmentScope: ctx.environmentScope, actorIdentity: ctx.actorIdentity,
+      }, req.params.receiptId ?? '');
+      res.status(200).json({ provider: 'myresoplan', source: 'live_adapter', receipt });
+    } catch (err) { next(err); }
+  });
+
+  router.get(
+    '/integrations/myresoplan/purchase-invoices',
+    validateRequest({ source: 'query', allowedKeys: ['supplierId', 'limit', 'offset'] }),
+    async (req, res, next) => {
+      try {
+        const ctx = req.isolationContext;
+        if (!ctx) throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+        if (ctx.environmentScope !== 'operational') throw new ApiError(403, 'MYRESOPLAN_LIVE_READ_BLOCKED', 'Live MyResoPlan reads are disabled outside the operational environment.');
+        const client = MyResoPlanAdapterClient.fromEnvironment();
+        const page = await client.listPurchaseInvoices({
+          orgId: ctx.orgId, environmentScope: ctx.environmentScope, actorIdentity: ctx.actorIdentity,
+        }, {
+          supplierId: typeof req.query.supplierId === 'string' ? req.query.supplierId : undefined,
+          limit: req.query.limit === undefined ? 20 : Number(req.query.limit),
+          offset: req.query.offset === undefined ? 0 : Number(req.query.offset),
+        });
+        res.status(200).json({ provider: 'myresoplan', source: 'live_adapter', ...page });
+      } catch (err) { next(err); }
+    }
+  );
+
+  router.get('/integrations/myresoplan/purchase-invoices/:invoiceId', async (req, res, next) => {
+    try {
+      const ctx = req.isolationContext;
+      if (!ctx) throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+      if (ctx.environmentScope !== 'operational') throw new ApiError(403, 'MYRESOPLAN_LIVE_READ_BLOCKED', 'Live MyResoPlan reads are disabled outside the operational environment.');
+      const client = MyResoPlanAdapterClient.fromEnvironment();
+      const invoice = await client.getPurchaseInvoice({
+        orgId: ctx.orgId, environmentScope: ctx.environmentScope, actorIdentity: ctx.actorIdentity,
+      }, req.params.invoiceId ?? '');
+      res.status(200).json({ provider: 'myresoplan', source: 'live_adapter', invoice });
+    } catch (err) { next(err); }
+  });
+
   router.post(
     '/integrations/myresoplan/purchase-orders/drafts',
     validateRequest({
