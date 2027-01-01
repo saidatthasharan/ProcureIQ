@@ -96,3 +96,14 @@ The feature branch now contains:
 - Unit coverage for registry readiness, placeholder detection, token caching, error redaction and URL/path confinement.
 
 These are reusable runtime primitives, not completed vendor integrations. No provider-specific token endpoint, resource endpoint, schema mapping, webhook signature validation, tenant consent or external sandbox handshake has been asserted as working. Provider adapters must be implemented and contract-tested individually against their official API specifications and customer/vendor sandbox tenants. Until then, the only available connector test remains a local simulation and outbound writes remain disabled.
+
+## MyResoPlan adapter integration (read-only first slice)
+
+MySource now has a first real provider-specific client for the existing MyResoPlan ERP adapter:
+- Calls only `GET /erp/v1/items` on the proprietary adapter; it does not call ERPNext directly.
+- Signs a short-lived HS256 service JWT using the adapter's documented client ID, audience, tenant ID, scope and JTI contract.
+- Resolves the ERP tenant from a server-side JSON mapping keyed by the authenticated MySource organisation ID. A request cannot supply or override the ERP tenant. Duplicate assignment of one ERP tenant to multiple MySource organisations is rejected.
+- Exposes `GET /api/integrations/myresoplan/items` for operational reads only. Sandbox and AI Lab calls are blocked before network access and continue to use synthetic demo data.
+- The service token has the least-privilege `items:read` scope and a two-minute lifetime. Provider errors are normalized without forwarding upstream response bodies.
+
+**Capability boundary:** the existing MyResoPlan adapter currently documents customers, items, sales orders, invoices/AR summary, reports and events. It does not yet expose supplier master, requisition, purchase-order, receipt or supplier-invoice operations needed for the full procurement lifecycle. MySource has not invented those endpoints. They must be added and tested in the MyResoPlan adapter as a separate approved workstream before supplier sync or PO handoff can be enabled. The MyResoPlan repository also records its POC as not production-ready; no production connection is claimed here.
