@@ -61,6 +61,8 @@ import { RagRetrievalMode } from '../../types/ragLab.ts';
 import { getConnectorReadiness, getConnectorReadinessById } from '../integrations/connectorRegistry.ts';
 import { MyResoPlanAdapterClient } from '../integrations/myResoPlanAdapterClient.ts';
 import { MyCuReSupplierClient } from '../integrations/myCuReSupplierClient.ts';
+import { IPostgresPool } from '../database/postgresClient.ts';
+import { RequisitionService, validateCreateRequisitionInput } from '../services/requisitionService.ts';
 
 const VALID_ROLES: ProcurementRole[] = [
   'category_buyer',
@@ -153,7 +155,9 @@ export function createApiRouter(
   sandboxService?: SandboxService,
   storageRegistry?: StorageBoundaryRegistry,
   f2Service?: PhaseF2ProcurementService,
-  f2Repositories?: IPhaseF2RepositoryRegistry
+  f2Repositories?: IPhaseF2RepositoryRegistry,
+  pgPool?: IPostgresPool,
+  appRole = 'procureiq_app'
 ): Router {
   const router = Router();
 
@@ -301,6 +305,59 @@ export function createApiRouter(
       }
     }
   );
+
+  // MySource standalone procurement — requisition intake and lifecycle.
+  if (pgPool) {
+    const requisitionService = new RequisitionService(pgPool, appRole);
+    router.get(
+      '/requisitions',
+      validateRequest({ source: 'query', allowedKeys: ['limit', 'offset'] }),
+      async (req, res, next) => {
+        try {
+          const ctx = req.isolationContext;
+          if (!ctx) throw new ApiError(401, 'REQUISITION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+          const limit = req.query.limit === undefined ? 50 : Number(req.query.limit);
+          const offset = req.query.offset === undefined ? 0 : Number(req.query.offset);
+          if (!Number.isInteger(limit) || !Number.isInteger(offset) || limit < 1 || offset < 0) {
+            throw new ApiError(400, 'REQUISITION_PAGINATION_INVALID', 'limit and offset must be non-negative integers; limit must be at least one.');
+          }
+          res.status(200).json(await requisitionService.list(ctx, limit, offset));
+        } catch (err) { next(err); }
+      }
+    );
+
+    router.post(
+      '/requisitions',
+      validateRequest({ source: 'body', requiredKeys: ['title', 'businessUnit', 'costCentre', 'requestedBy', 'needByDate', 'justification', 'lines'], allowedKeys: ['title', 'description', 'businessUnit', 'costCentre', 'currency', 'requestedBy', 'needByDate', 'justification', 'lines'] }),
+      async (req, res, next) => {
+        try {
+          const ctx = req.isolationContext;
+          if (!ctx) throw new ApiError(401, 'REQUISITION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+          const input = validateCreateRequisitionInput(req.body);
+          const requisition = await requisitionService.create(ctx, input);
+          res.status(201).json({ requisition });
+        } catch (err) { next(err); }
+      }
+    );
+
+    router.get('/requisitions/:requisitionId', async (req, res, next) => {
+      try {
+        const ctx = req.isolationContext;
+        if (!ctx) throw new ApiError(401, 'REQUISITION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+        const requisition = await requisitionService.get(ctx, req.params.requisitionId ?? '');
+        res.status(200).json({ requisition });
+      } catch (err) { next(err); }
+    });
+
+    router.post('/requisitions/:requisitionId/submit', async (req, res, next) => {
+      try {
+        const ctx = req.isolationContext;
+        if (!ctx) throw new ApiError(401, 'REQUISITION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+        const requisition = await requisitionService.submit(ctx, req.params.requisitionId ?? '');
+        res.status(200).json({ requisition });
+      } catch (err) { next(err); }
+    });
+  }
 
   // Release 2 — Six Logical Storage Boundaries Telemetry & Isolation Summary
   router.get('/storage/boundaries', (req, res, next) => {
