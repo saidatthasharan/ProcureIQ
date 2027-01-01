@@ -211,7 +211,8 @@ it("purchase receipt and supplier invoice reads use dedicated scopes and preserv
         lines: [{ itemCode: 'ITEM-001', quantity: 100, rate: 12.5, amount: 1250, purchaseOrderId: 'PUR-ORD-0001', purchaseReceiptId: 'MAT-PRE-0001' }],
       }), { status: 200 });
     }
-    return new Response(JSON.stringify({ data: [], limit: 10, offset: 0 }), { status: 200 });
+    const requestedUrl = new URL(String(input));
+    return new Response(JSON.stringify({ data: [], limit: Number(requestedUrl.searchParams.get('limit')), offset: Number(requestedUrl.searchParams.get('offset')) }), { status: 200 });
   }) as typeof fetch;
   const client = new MyResoPlanAdapterClient(config, fetchMock);
   const receipts = await client.listPurchaseReceipts(context, { supplierId: 'SUP-001', limit: 10 });
