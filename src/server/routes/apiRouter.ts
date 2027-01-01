@@ -63,6 +63,7 @@ import { MyResoPlanAdapterClient } from '../integrations/myResoPlanAdapterClient
 import { MyCuReSupplierClient } from '../integrations/myCuReSupplierClient.ts';
 import { IPostgresPool } from '../database/postgresClient.ts';
 import { RequisitionService, validateCreateRequisitionInput } from '../services/requisitionService.ts';
+import { runThreeWayMatch } from '../services/threeWayMatchService.ts';
 
 const VALID_ROLES: ProcurementRole[] = [
   'category_buyer',
@@ -1621,6 +1622,53 @@ export function createApiRouter(
       res.status(200).json({ provider: 'myresoplan', source: 'live_adapter', invoice });
     } catch (err) { next(err); }
   });
+
+  router.post(
+    '/integrations/myresoplan/three-way-match',
+    validateRequest({ source: 'body', requiredKeys: ['purchaseOrderId', 'invoiceId'], allowedKeys: ['purchaseOrderId', 'invoiceId'] }),
+    async (req, res, next) => {
+      try {
+        const ctx = req.isolationContext;
+        if (!ctx) throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+        if (ctx.environmentScope !== 'operational') throw new ApiError(403, 'MYRESOPLAN_LIVE_READ_BLOCKED', 'Live MyResoPlan reads are disabled outside the operational environment.');
+        const body = req.body as { purchaseOrderId?: unknown; invoiceId?: unknown };
+        if (typeof body.purchaseOrderId !== 'string' || !body.purchaseOrderId.trim() ||
+            typeof body.invoiceId !== 'string' || !body.invoiceId.trim()) {
+          throw new ApiError(400, 'THREE_WAY_MATCH_INPUT_INVALID', 'Purchase Order ID and supplier invoice ID are required.');
+        }
+        const client = MyResoPlanAdapterClient.fromEnvironment();
+        const context = { orgId: ctx.orgId, environmentScope: ctx.environmentScope, actorIdentity: ctx.actorIdentity };
+        const [purchaseOrder, invoice] = await Promise.all([
+          client.getPurchaseOrder(context, body.purchaseOrderId.trim()),
+          client.getPurchaseInvoice(context, body.invoiceId.trim()),
+        ]);
+        const receiptIds = [...new Set(invoice.lines
+          .map(line => line.purchaseReceiptId)
+          .filter((id): id is string => typeof id === 'string' && id.trim().length > 0))];
+        const receipts = await Promise.all(receiptIds.map(id => client.getPurchaseReceipt(context, id)));
+        const result = runThreeWayMatch({
+          purchaseOrder: {
+            id: purchaseOrder.id, supplierId: purchaseOrder.supplierId,
+            currency: purchaseOrder.currency, docStatus: purchaseOrder.docStatus,
+            lines: purchaseOrder.lines.map(line => ({
+              lineId: line.lineId, itemCode: line.itemCode, qty: line.qty,
+              rate: line.rate, amount: line.amount,
+            })),
+          },
+          receipts: receipts.map(receipt => ({
+            id: receipt.id, supplierId: receipt.supplierId, purchaseOrderId: receipt.purchaseOrderId,
+            currency: receipt.currency, docStatus: receipt.docStatus,
+            lines: receipt.lines,
+          })),
+          invoice: {
+            id: invoice.id, supplierId: invoice.supplierId, currency: invoice.currency,
+            docStatus: invoice.docStatus, lines: invoice.lines,
+          },
+        });
+        res.status(200).json({ provider: 'mysource', source: 'deterministic_three_way_match', result });
+      } catch (err) { next(err); }
+    }
+  );
 
   router.post(
     '/integrations/myresoplan/purchase-orders/drafts',
