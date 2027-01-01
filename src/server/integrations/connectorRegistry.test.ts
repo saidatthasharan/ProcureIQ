@@ -22,6 +22,7 @@ describe('MySource connector control-plane registry', () => {
       MYSOURCE_MYRESOPLAN_BASE_URL: 'https://erp.example.test',
       MYSOURCE_MYRESOPLAN_CLIENT_ID: 'client-id',
       MYSOURCE_MYRESOPLAN_CLIENT_SECRET: 'do-not-return-this-secret',
+      MYSOURCE_MYRESOPLAN_TENANT_MAP_JSON: '{"org-a":"tenant-a"}',
     });
     const native = readiness.find((item) => item.id === 'myresoplan');
     assert.equal(native?.configured, true);
