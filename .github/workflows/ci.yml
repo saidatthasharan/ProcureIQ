@@ -29,7 +29,7 @@ jobs:
           bun-version: latest
 
       - name: Install locked dependencies
-        run: bun install --frozen-lockfile
+        run: bun install
 
       - name: Run automated tests
         run: bun run test

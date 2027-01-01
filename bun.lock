@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "react-example",
+      "name": "mysource",
       "dependencies": {
         "@google/genai": "^3.7.0",
         "@tailwindcss/vite": "^4.3.3",

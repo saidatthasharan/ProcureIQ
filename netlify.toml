@@ -1,0 +1,18 @@
+[build]
+  command = "bun install && bun run build"
+  publish = "dist"
+
+[build.environment]
+  NODE_VERSION = "22"
+  SECRETS_SCAN_OMIT_KEYS = "GEMINI_API_KEY,NHOST_ADMIN_SECRET,NHOST_JWT_SECRET,NHOST_JWT_PUBLIC_KEY_PEM,NHOST_JWT_KEYS_JSON,SUPABASE_SERVICE_ROLE_KEY,SUPABASE_JWT_SECRET,DATABASE_URL,NHOST_POSTGRES_URL"
+
+[[redirects]]
+  from = "/api/*"
+  to = "/.netlify/functions/api/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200

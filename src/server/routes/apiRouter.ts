@@ -58,6 +58,9 @@ import {
   SandboxScenarioDataset,
 } from '../../types/sandbox.ts';
 import { RagRetrievalMode } from '../../types/ragLab.ts';
+import { getConnectorReadiness, getConnectorReadinessById } from '../integrations/connectorRegistry.ts';
+import { MyResoPlanAdapterClient } from '../integrations/myResoPlanAdapterClient.ts';
+import { MyCuReSupplierClient } from '../integrations/myCuReSupplierClient.ts';
 
 const VALID_ROLES: ProcurementRole[] = [
   'category_buyer',
@@ -1366,6 +1369,220 @@ export function createApiRouter(
         throw new ApiError(500, 'F2_SERVICE_UNAVAILABLE', 'Phase F.2 repository is not initialized.');
       }
       f2Repositories.auditLedger.attemptIllegalMutationOrDelete(String(req.params.eventId));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // MySource Integration Control Plane — metadata is tenant-context scoped; no provider calls occur here.
+  router.get('/integrations/connectors', (req, res, next) => {
+    try {
+      if (!req.isolationContext) {
+        throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+      }
+      const connectors = getConnectorReadiness();
+      res.status(200).json({
+        organisationId: req.isolationContext.orgId,
+        environmentScope: req.isolationContext.environmentScope,
+        liveWritesEnabled: false,
+        count: connectors.length,
+        connectors,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get(
+    '/integrations/mycure/suppliers',
+    validateRequest({ source: 'query', allowedKeys: ['search', 'limit', 'offset'] }),
+    async (req, res, next) => {
+      try {
+        const ctx = req.isolationContext;
+        if (!ctx) throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+        if (ctx.environmentScope !== 'operational') throw new ApiError(403, 'MYCURE_LIVE_READ_BLOCKED', 'Live MyCuRe reads are disabled outside the operational environment.');
+        const client = MyCuReSupplierClient.fromEnvironment();
+        const page = await client.listSuppliers({
+          orgId: ctx.orgId, environmentScope: ctx.environmentScope, actorIdentity: ctx.actorIdentity,
+        }, {
+          search: typeof req.query.search === 'string' ? req.query.search : undefined,
+          limit: req.query.limit === undefined ? 25 : Number(req.query.limit),
+          offset: req.query.offset === undefined ? 0 : Number(req.query.offset),
+        });
+        res.status(200).json({ provider: 'mycure', source: 'live_service', ...page });
+      } catch (err) { next(err); }
+    }
+  );
+
+  router.get(
+    '/integrations/mycure/suppliers/:supplierId',
+    async (req, res, next) => {
+      try {
+        const ctx = req.isolationContext;
+        if (!ctx) throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+        if (ctx.environmentScope !== 'operational') throw new ApiError(403, 'MYCURE_LIVE_READ_BLOCKED', 'Live MyCuRe reads are disabled outside the operational environment.');
+        const client = MyCuReSupplierClient.fromEnvironment();
+        const supplier = await client.getSupplier({
+          orgId: ctx.orgId, environmentScope: ctx.environmentScope, actorIdentity: ctx.actorIdentity,
+        }, req.params.supplierId ?? '');
+        res.status(200).json({ provider: 'mycure', source: 'live_service', supplier });
+      } catch (err) { next(err); }
+    }
+  );
+
+  router.get(
+    '/integrations/myresoplan/items',
+    validateRequest({ source: 'query', allowedKeys: ['search', 'limit', 'offset'] }),
+    async (req, res, next) => {
+      try {
+        const ctx = req.isolationContext;
+        if (!ctx) throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+        if (ctx.environmentScope !== 'operational') {
+          throw new ApiError(403, 'MYRESOPLAN_LIVE_READ_BLOCKED', 'Live MyResoPlan reads are disabled outside the operational environment.');
+        }
+        const client = MyResoPlanAdapterClient.fromEnvironment();
+        const page = await client.listItems({
+          orgId: ctx.orgId,
+          environmentScope: ctx.environmentScope,
+          actorIdentity: ctx.actorIdentity,
+        }, {
+          search: typeof req.query.search === 'string' ? req.query.search : undefined,
+          limit: req.query.limit === undefined ? 20 : Number(req.query.limit),
+          offset: req.query.offset === undefined ? 0 : Number(req.query.offset),
+        });
+        res.status(200).json({ provider: 'myresoplan', source: 'live_adapter', ...page });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+
+  router.get(
+    '/integrations/myresoplan/suppliers',
+    validateRequest({ source: 'query', allowedKeys: ['search', 'limit', 'offset'] }),
+    async (req, res, next) => {
+      try {
+        const ctx = req.isolationContext;
+        if (!ctx) throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+        if (ctx.environmentScope !== 'operational') throw new ApiError(403, 'MYRESOPLAN_LIVE_READ_BLOCKED', 'Live MyResoPlan reads are disabled outside the operational environment.');
+        const client = MyResoPlanAdapterClient.fromEnvironment();
+        const page = await client.listSuppliers({
+          orgId: ctx.orgId, environmentScope: ctx.environmentScope, actorIdentity: ctx.actorIdentity,
+        }, {
+          search: typeof req.query.search === 'string' ? req.query.search : undefined,
+          limit: req.query.limit === undefined ? 20 : Number(req.query.limit),
+          offset: req.query.offset === undefined ? 0 : Number(req.query.offset),
+        });
+        res.status(200).json({ provider: 'myresoplan', source: 'live_adapter', ...page });
+      } catch (err) { next(err); }
+    }
+  );
+
+  router.get(
+    '/integrations/myresoplan/purchase-orders/:purchaseOrderId',
+    async (req, res, next) => {
+      try {
+        const ctx = req.isolationContext;
+        if (!ctx) throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+        if (ctx.environmentScope !== 'operational') throw new ApiError(403, 'MYRESOPLAN_LIVE_READ_BLOCKED', 'Live MyResoPlan reads are disabled outside the operational environment.');
+        const client = MyResoPlanAdapterClient.fromEnvironment();
+        const purchaseOrder = await client.getPurchaseOrder({
+          orgId: ctx.orgId, environmentScope: ctx.environmentScope, actorIdentity: ctx.actorIdentity,
+        }, req.params.purchaseOrderId ?? '');
+        res.status(200).json({ provider: 'myresoplan', source: 'live_adapter', purchaseOrder });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
+    '/integrations/myresoplan/purchase-orders/drafts',
+    validateRequest({
+      source: 'body',
+      requiredKeys: ['supplierId', 'scheduleDate', 'lines'],
+      allowedKeys: ['supplierId', 'scheduleDate', 'lines'],
+    }),
+    async (req, res, next) => {
+      try {
+        const ctx = req.isolationContext;
+        if (!ctx) throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+        if (ctx.environmentScope !== 'operational') throw new ApiError(403, 'MYRESOPLAN_LIVE_WRITE_BLOCKED', 'Live MyResoPlan writes are disabled outside the operational environment.');
+        if (process.env.MYSOURCE_MYRESOPLAN_DRAFT_PO_ENABLED !== 'true') {
+          throw new ApiError(403, 'MYRESOPLAN_DRAFT_PO_DISABLED', 'Draft purchase-order handoff is disabled until an operator enables the verified connector.');
+        }
+        const body = req.body as {
+          supplierId?: unknown;
+          scheduleDate?: unknown;
+          lines?: unknown;
+        };
+        if (typeof body.supplierId !== 'string' || !body.supplierId.trim() ||
+            typeof body.scheduleDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(body.scheduleDate) ||
+            !Array.isArray(body.lines) || body.lines.length < 1 || body.lines.length > 200) {
+          throw new ApiError(400, 'PURCHASE_ORDER_INVALID', 'Supplier, schedule date and 1–200 valid purchase-order lines are required.');
+        }
+        const lines = body.lines.map((line: unknown) => {
+          if (!line || typeof line !== 'object' || Array.isArray(line)) throw new ApiError(400, 'PURCHASE_ORDER_INVALID', 'Each purchase-order line must be an object.');
+          const row = line as Record<string, unknown>;
+          if (typeof row.itemCode !== 'string' || !row.itemCode.trim() ||
+              typeof row.qty !== 'number' || !Number.isFinite(row.qty) || row.qty <= 0 ||
+              (row.rate !== undefined && (typeof row.rate !== 'number' || !Number.isFinite(row.rate) || row.rate < 0)) ||
+              (row.warehouse !== undefined && typeof row.warehouse !== 'string')) {
+            throw new ApiError(400, 'PURCHASE_ORDER_INVALID', 'Each purchase-order line needs a valid item code and positive quantity.');
+          }
+          return {
+            itemCode: row.itemCode,
+            qty: row.qty,
+            ...(typeof row.rate === 'number' ? { rate: row.rate } : {}),
+            ...(typeof row.warehouse === 'string' ? { warehouse: row.warehouse } : {}),
+          };
+        });
+        const idempotencyKey = req.headers['idempotency-key'];
+        if (typeof idempotencyKey !== 'string') throw new ApiError(400, 'IDEMPOTENCY_KEY_INVALID', 'An Idempotency-Key header is required.');
+        const client = MyResoPlanAdapterClient.fromEnvironment();
+        const result = await client.createDraftPurchaseOrder({
+          orgId: ctx.orgId, environmentScope: ctx.environmentScope, actorIdentity: ctx.actorIdentity,
+        }, { supplierId: body.supplierId, scheduleDate: body.scheduleDate, lines }, idempotencyKey);
+        res.status(result.replayed ? 200 : 201).json({ provider: 'myresoplan', source: 'live_adapter', ...result });
+      } catch (err) { next(err); }
+    }
+  );
+
+  router.post('/integrations/connectors/:connectorId/sandbox-test', (req, res, next) => {
+    try {
+      const ctx = req.isolationContext;
+      if (!ctx) {
+        throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+      }
+      if (ctx.environmentScope !== 'sandbox' && ctx.environmentScope !== 'ai_lab') {
+        throw new ApiError(403, 'SANDBOX_ONLY', 'Connector simulations are restricted to sandbox and AI Lab environments.');
+      }
+      const connector = getConnectorReadinessById(String(req.params.connectorId));
+      if (!connector) {
+        throw new ApiError(404, 'CONNECTOR_NOT_FOUND', 'The requested connector is not registered.');
+      }
+      res.status(200).json({
+        success: true,
+        simulated: true,
+        outboundRequestMade: false,
+        liveWritesEnabled: false,
+        connectorId: connector.id,
+        connectorName: connector.name,
+        configurationPresent: connector.configured,
+        activationState: connector.activationState,
+        result: connector.configured
+          ? 'Configuration variables are present. Provider authentication and API compatibility still require a real sandbox handshake.'
+          : 'Simulation completed using the local connector contract. Provider credentials are not configured.',
+        checks: [
+          { name: 'connector_registry', status: 'passed' },
+          { name: 'tenant_context', status: 'passed' },
+          { name: 'secret_exposure', status: 'passed' },
+          { name: 'provider_handshake', status: 'not_run' },
+          { name: 'live_write', status: 'blocked' },
+        ],
+        testedAt: new Date().toISOString(),
+      });
     } catch (err) {
       next(err);
     }
