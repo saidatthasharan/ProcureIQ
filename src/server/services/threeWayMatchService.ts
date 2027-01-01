@@ -85,6 +85,8 @@ export function runThreeWayMatch(input: {
   }
   const lines: ThreeWayMatchLine[] = invoice.lines.map((invoiceLine) => {
     const issues: string[] = [...receiptIssues];
+    if (invoiceLine.purchaseOrderId && invoiceLine.purchaseOrderId !== purchaseOrder.id) issues.push('Invoice line references a different Purchase Order.');
+    if (invoiceLine.quantity <= 0) issues.push('Invoiced quantity must be greater than zero.');
     const poCandidates = purchaseOrder.lines.filter((line) =>
       invoiceLine.purchaseOrderLineId
         ? line.lineId === invoiceLine.purchaseOrderLineId
@@ -101,9 +103,13 @@ export function runThreeWayMatch(input: {
     }
     const poLine = poCandidates[0]!;
     const poLineId = poLine.lineId;
-    const receiptLines = receipts.flatMap((receipt) => receipt.lines.filter((line) =>
-      line.purchaseOrderId === purchaseOrder.id &&
-      (poLineId ? line.purchaseOrderLineId === poLineId : line.itemCode === poLine.itemCode)
+    const referencedReceipts = invoiceLine.purchaseReceiptId
+      ? receipts.filter((receipt) => receipt.id === invoiceLine.purchaseReceiptId)
+      : receipts;
+    if (invoiceLine.purchaseReceiptId && referencedReceipts.length === 0) issues.push('Invoice references a receipt that was not supplied to the match.');
+    const receiptLines = referencedReceipts.flatMap((receipt) => receipt.lines.filter((line) =>
+      (line.purchaseOrderId ?? receipt.purchaseOrderId) === purchaseOrder.id &&
+      (line.purchaseOrderLineId ? line.purchaseOrderLineId === poLineId : line.itemCode === poLine.itemCode)
     ));
     if (!receiptLines.length) issues.push('No goods receipt evidence exists for this Purchase Order line.');
     const accepted = receiptLines.reduce((sum, line) => sum + scaled(Math.max(0, line.quantity - line.rejectedQuantity), 'accepted received quantity'), 0n);
@@ -117,7 +123,7 @@ export function runThreeWayMatch(input: {
     if (invoiced - ordered > scaled(quantityTolerance, 'quantity tolerance')) issues.push('Invoiced quantity exceeds ordered quantity.');
     if (abs(invoiceRate - poRate) * invoiced / SCALE > scaled(amountTolerance, 'amount tolerance')) issues.push('Invoice unit rate differs from the Purchase Order rate.');
     if (abs(invoiceAmount - expectedAmount) > scaled(amountTolerance, 'amount tolerance')) issues.push('Invoice line amount differs from the Purchase Order rate × invoiced quantity.');
-    const status = issues.some((issue) => issue.startsWith('No goods receipt')) ? 'blocked' : issues.length ? 'variance' : 'matched';
+    const status = issues.some((issue) => issue.startsWith('No goods receipt') || issue.startsWith('Invoice references') || issue.startsWith('Invoice line references') || issue.startsWith('No matching Purchase Order') || issue.startsWith('Item code is ambiguous') || issue.startsWith('Receipt ')) ? 'blocked' : issues.length ? 'variance' : 'matched';
     return {
       itemCode: invoiceLine.itemCode, ...(poLineId ? { purchaseOrderLineId: poLineId } : {}),
       orderedQuantity: display(ordered), acceptedReceivedQuantity: display(accepted),
