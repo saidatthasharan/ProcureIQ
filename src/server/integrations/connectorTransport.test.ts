@@ -62,11 +62,11 @@ describe('MySource secure connector transport', () => {
       (error: unknown) => error instanceof ApiError && error.code === 'CONNECTOR_BASE_URL_INSECURE',
     );
     const transport = new ConnectorHttpTransport('https://erp.example.test/api/v1');
-    assert.throws(
+    await assert.rejects(
       () => transport.request('//attacker.example.test/steal', 'access-token'),
       (error: unknown) => error instanceof ApiError && error.code === 'CONNECTOR_PATH_INVALID',
     );
-    assert.throws(
+    await assert.rejects(
       () => transport.request('/api/v1/../../admin', 'access-token'),
       (error: unknown) => error instanceof ApiError && error.code === 'CONNECTOR_PATH_INVALID',
     );
