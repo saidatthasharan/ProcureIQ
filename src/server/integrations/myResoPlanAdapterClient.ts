@@ -37,7 +37,7 @@ function parseTenantMap(raw: string): Record<string, string> {
   }
   const entries = Object.entries(value as Record<string, unknown>);
   if (!entries.length || entries.some(([orgId, tenantId]) =>
-    !orgId.trim() || typeof tenantId !== 'string' || !/^[a-z0-9-]{1,63}$/i.test(tenantId)
+    !orgId.trim() || typeof tenantId !== 'string' || !/^[a-z0-9-]{1,63}$/.test(tenantId)
   )) {
     throw new ApiError(500, 'MYRESOPLAN_TENANT_MAP_INVALID', 'MyResoPlan tenant map entries must map MySource organisation IDs to valid adapter tenant IDs.');
   }
