@@ -137,7 +137,7 @@ export class MyResoPlanAdapterClient {
     }
     const tenantId = this.#tenantMap[context.orgId];
     if (!tenantId) throw new ApiError(403, 'MYRESOPLAN_TENANT_NOT_MAPPED', 'No operator-approved MyResoPlan tenant is mapped to this MySource organisation.');
-    if (!/^[^\\u0000-\\u001f<>/]{1,140}$/.test(purchaseOrderId)) {
+    if (!/^[^<>/]{1,140}$/.test(purchaseOrderId) || /[\x00-\x1f]/.test(purchaseOrderId)) {
       throw new ApiError(400, 'MYRESOPLAN_PURCHASE_ORDER_ID_INVALID', 'MyResoPlan purchase-order ID is invalid.');
     }
     const url = new URL(`/erp/v1/purchase-orders/${encodeURIComponent(purchaseOrderId)}`, this.#baseUrl);
