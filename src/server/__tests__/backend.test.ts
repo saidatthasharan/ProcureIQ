@@ -75,6 +75,40 @@ import {
   InMemoryPhaseF2RepositoryRegistry,
 } from '../repositories/f2ProcurementRepositories.ts';
 import { StatefulMockPostgresPool } from './mockPostgresPool.ts';
+import { validateCreateRequisitionInput } from '../services/requisitionService.ts';
+
+describe('MySource — Standalone Requisition Intake Validation', () => {
+  it('accepts a valid multi-line requisition and normalises currency and optional fields', () => {
+    const value = validateCreateRequisitionInput({
+      title: 'Packaging materials — Q2',
+      businessUnit: 'Operations',
+      costCentre: 'HYD-OPS-01',
+      requestedBy: 'Buyer One',
+      needByDate: '2027-02-15',
+      justification: 'Required for planned production demand.',
+      lines: [
+        { description: 'Corrugated carton', quantity: 120, uom: 'Box', estimatedUnitPrice: 42.5 },
+        { itemCode: 'PKG-02', description: 'Protective insert', quantity: 50, uom: 'Piece', estimatedUnitPrice: 8 },
+      ],
+    });
+    assert.equal(value.currency, 'INR');
+    assert.equal(value.lines.length, 2);
+    assert.equal(value.lines[0]?.currency, 'INR');
+    assert.equal(value.lines[1]?.itemCode, 'PKG-02');
+  });
+
+  it('rejects invalid dates, zero quantities, negative prices and empty line collections', () => {
+    const base = {
+      title: 'Test requisition', businessUnit: 'Ops', costCentre: 'CC-1',
+      requestedBy: 'Buyer', needByDate: '2027-02-15', justification: 'Need',
+      lines: [{ description: 'Item', quantity: 1, uom: 'Each' }],
+    };
+    assert.throws(() => validateCreateRequisitionInput({ ...base, needByDate: '2027-02-30' }));
+    assert.throws(() => validateCreateRequisitionInput({ ...base, lines: [] }));
+    assert.throws(() => validateCreateRequisitionInput({ ...base, lines: [{ description: 'Item', quantity: 0, uom: 'Each' }] }));
+    assert.throws(() => validateCreateRequisitionInput({ ...base, lines: [{ description: 'Item', quantity: 1, uom: 'Each', estimatedUnitPrice: -1 }] }));
+  });
+});
 
 describe('Phase F.1 — Environment Configuration & Validation', () => {
   it('treats placeholder or empty values as unconfigured and emits clear warnings', () => {
