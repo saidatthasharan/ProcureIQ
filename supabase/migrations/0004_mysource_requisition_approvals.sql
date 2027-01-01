@@ -60,6 +60,15 @@ CREATE POLICY p_requisition_approval_update ON public.requisition_approval_stage
     AND environment_scope::text = NULLIF(current_setting('procureiq.environment_scope', true), '')
   );
 
+CREATE POLICY p_requisitions_finance_approval_update ON public.requisitions
+  FOR UPDATE USING (
+    public.user_has_org_role(org_id, ARRAY['finance_controller']::public.procurement_role[])
+    AND environment_scope::text = NULLIF(current_setting('procureiq.environment_scope', true), '')
+  ) WITH CHECK (
+    public.user_has_org_role(org_id, ARRAY['finance_controller']::public.procurement_role[])
+    AND environment_scope::text = NULLIF(current_setting('procureiq.environment_scope', true), '')
+  );
+
 GRANT SELECT, INSERT, UPDATE ON public.requisition_approval_stages TO procureiq_app;
 GRANT UPDATE (requester_identity) ON public.requisitions TO procureiq_app;
 
