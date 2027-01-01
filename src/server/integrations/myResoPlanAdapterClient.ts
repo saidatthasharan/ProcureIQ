@@ -1,0 +1,151 @@
+import { createHmac, randomUUID } from 'node:crypto';
+import { ApiError } from '../middleware/errorHandler.ts';
+import { ConnectorRequestContext, FetchLike } from './connectorTransport.ts';
+
+export interface MyResoPlanItem {
+  itemCode: string;
+  name: string;
+  group: string;
+  uom: string;
+  isStockItem: boolean;
+  standardRate: number;
+}
+export interface MyResoPlanItemPage {
+  data: MyResoPlanItem[];
+  limit: number;
+  offset: number;
+}
+export interface MyResoPlanAdapterConfig {
+  baseUrl: string;
+  clientId: string;
+  signingKey: string;
+  tenantMapJson: string;
+  audience?: string;
+}
+function b64url(value: string | Buffer): string {
+  return Buffer.from(value).toString('base64url');
+}
+function parseTenantMap(raw: string): Record<string, string> {
+  let value: unknown;
+  try { value = JSON.parse(raw); }
+  catch { throw new ApiError(500, 'MYRESOPLAN_TENANT_MAP_INVALID', 'MyResoPlan tenant map must be valid JSON.'); }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new ApiError(500, 'MYRESOPLAN_TENANT_MAP_INVALID', 'MyResoPlan tenant map must be a JSON object.');
+  }
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (!entries.length || entries.some(([orgId, tenantId]) =>
+    !orgId.trim() || typeof tenantId !== 'string' || !/^[a-z0-9-]{1,63}$/i.test(tenantId)
+  )) {
+    throw new ApiError(500, 'MYRESOPLAN_TENANT_MAP_INVALID', 'MyResoPlan tenant map entries must map MySource organisation IDs to valid adapter tenant IDs.');
+  }
+  const tenantIds = entries.map(([, tenantId]) => tenantId as string);
+  if (new Set(tenantIds).size !== tenantIds.length) {
+    throw new ApiError(500, 'MYRESOPLAN_TENANT_MAP_COLLISION', 'One MyResoPlan tenant cannot be assigned to multiple MySource organisations.');
+  }
+  return Object.fromEntries(entries as [string, string][]);
+}
+
+/**
+ * Read-only MyResoPlan connector. It talks to the proprietary MyMark ERPNext
+ * adapter, never to ERPNext directly. Tenant mapping is operator-owned and
+ * keyed by the authenticated MySource organisation ID.
+ */
+export class MyResoPlanAdapterClient {
+  readonly #baseUrl: URL;
+  readonly #clientId: string;
+  readonly #signingKey: string;
+  readonly #tenantMap: Record<string, string>;
+  readonly #audience: string;
+  readonly #fetch: FetchLike;
+
+  constructor(config: MyResoPlanAdapterConfig, fetchImpl: FetchLike = fetch) {
+    let base: URL;
+    try { base = new URL(config.baseUrl); }
+    catch { throw new ApiError(500, 'MYRESOPLAN_BASE_URL_INVALID', 'MyResoPlan adapter URL must be a valid HTTPS URL.'); }
+    if (base.protocol !== 'https:' || base.username || base.password || base.search || base.hash) {
+      throw new ApiError(500, 'MYRESOPLAN_BASE_URL_INVALID', 'MyResoPlan adapter URL must use HTTPS and contain no credentials, query or fragment.');
+    }
+    if (!config.clientId.trim() || config.signingKey.trim().length < 32) {
+      throw new ApiError(500, 'MYRESOPLAN_CREDENTIALS_INVALID', 'MyResoPlan adapter client ID and a signing key of at least 32 characters are required.');
+    }
+    this.#baseUrl = base;
+    this.#clientId = config.clientId;
+    this.#signingKey = config.signingKey;
+    this.#tenantMap = parseTenantMap(config.tenantMapJson);
+    this.#audience = config.audience?.trim() || 'mymark-erp-adapter';
+    this.#fetch = fetchImpl;
+  }
+
+  static fromEnvironment(env: NodeJS.ProcessEnv = process.env, fetchImpl: FetchLike = fetch): MyResoPlanAdapterClient {
+    const baseUrl = env.MYSOURCE_MYRESOPLAN_BASE_URL?.trim();
+    const clientId = env.MYSOURCE_MYRESOPLAN_CLIENT_ID?.trim();
+    const signingKey = env.MYSOURCE_MYRESOPLAN_CLIENT_SECRET?.trim();
+    const tenantMapJson = env.MYSOURCE_MYRESOPLAN_TENANT_MAP_JSON?.trim();
+    if (!baseUrl || !clientId || !signingKey || !tenantMapJson) {
+      throw new ApiError(503, 'MYRESOPLAN_NOT_CONFIGURED', 'MyResoPlan adapter credentials and operator tenant mapping are not configured.');
+    }
+    return new MyResoPlanAdapterClient({
+      baseUrl, clientId, signingKey, tenantMapJson,
+      audience: env.MYSOURCE_MYRESOPLAN_ADAPTER_AUDIENCE,
+    }, fetchImpl);
+  }
+
+  private serviceToken(tenantId: string, subject: string): string {
+    const now = Math.floor(Date.now() / 1000);
+    const header = b64url(JSON.stringify({ alg: 'HS256', typ: 'JWT', kid: this.#clientId }));
+    const payload = b64url(JSON.stringify({
+      iss: this.#clientId,
+      aud: this.#audience,
+      tenant_id: tenantId,
+      scope: 'items:read',
+      iat: now,
+      exp: now + 120,
+      jti: randomUUID(),
+      sub: subject.slice(0, 200),
+    }));
+    const signature = createHmac('sha256', this.#signingKey).update(`${header}.${payload}`).digest();
+    return `${header}.${payload}.${b64url(signature)}`;
+  }
+
+  async listItems(
+    context: ConnectorRequestContext,
+    query: { search?: string; limit?: number; offset?: number } = {},
+  ): Promise<MyResoPlanItemPage> {
+    if (context.environmentScope !== 'operational') {
+      throw new ApiError(403, 'MYRESOPLAN_LIVE_READ_BLOCKED', 'Live MyResoPlan reads are disabled outside the operational environment. Use the synthetic sandbox catalogue.');
+    }
+    const tenantId = this.#tenantMap[context.orgId];
+    if (!tenantId) {
+      throw new ApiError(403, 'MYRESOPLAN_TENANT_NOT_MAPPED', 'No operator-approved MyResoPlan tenant is mapped to this MySource organisation.');
+    }
+    const limit = Math.max(1, Math.min(100, Math.trunc(query.limit ?? 20)));
+    const offset = Math.max(0, Math.min(100_000, Math.trunc(query.offset ?? 0)));
+    const url = new URL('/erp/v1/items', this.#baseUrl);
+    if (query.search?.trim()) url.searchParams.set('search', query.search.trim().slice(0, 60));
+    url.searchParams.set('limit', String(limit));
+    url.searchParams.set('offset', String(offset));
+    let response: Response;
+    try {
+      response = await this.#fetch(url, {
+        method: 'GET',
+        headers: { accept: 'application/json', authorization: `Bearer ${this.serviceToken(tenantId, context.actorIdentity)}` },
+        signal: AbortSignal.timeout(15_000),
+        redirect: 'error',
+      });
+    } catch {
+      throw new ApiError(502, 'MYRESOPLAN_ADAPTER_UNAVAILABLE', 'MyResoPlan adapter could not be reached. Sensitive connection details were suppressed.');
+    }
+    if (!response.ok) {
+      const status = response.status === 401 || response.status === 403 ? 502 : response.status === 404 ? 404 : response.status >= 500 ? 503 : 502;
+      throw new ApiError(status, 'MYRESOPLAN_ADAPTER_REQUEST_FAILED', 'MyResoPlan adapter rejected or could not complete the catalogue request.');
+    }
+    let payload: unknown;
+    try { payload = await response.json(); }
+    catch { throw new ApiError(502, 'MYRESOPLAN_RESPONSE_INVALID', 'MyResoPlan adapter returned invalid JSON.'); }
+    const page = payload as Partial<MyResoPlanItemPage>;
+    if (!Array.isArray(page.data) || typeof page.limit !== 'number' || typeof page.offset !== 'number') {
+      throw new ApiError(502, 'MYRESOPLAN_RESPONSE_INVALID', 'MyResoPlan adapter response did not match the item catalogue contract.');
+    }
+    return page as MyResoPlanItemPage;
+  }
+}
