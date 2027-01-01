@@ -41,6 +41,6 @@ describe('MySource connector control-plane registry', () => {
       MYSOURCE_MYCURE_CLIENT_SECRET: '',
     });
     assert.equal(connector?.configured, false);
-    assert.equal(connector?.missingEnvironment.length, 3);
+    assert.equal(connector?.missingEnvironment.length, 4);
   });
 });
