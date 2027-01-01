@@ -1479,6 +1479,24 @@ export function createApiRouter(
     }
   );
 
+  router.get(
+    '/integrations/myresoplan/purchase-orders/:purchaseOrderId',
+    async (req, res, next) => {
+      try {
+        const ctx = req.isolationContext;
+        if (!ctx) throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+        if (ctx.environmentScope !== 'operational') throw new ApiError(403, 'MYRESOPLAN_LIVE_READ_BLOCKED', 'Live MyResoPlan reads are disabled outside the operational environment.');
+        const client = MyResoPlanAdapterClient.fromEnvironment();
+        const purchaseOrder = await client.getPurchaseOrder({
+          orgId: ctx.orgId, environmentScope: ctx.environmentScope, actorIdentity: ctx.actorIdentity,
+        }, req.params.purchaseOrderId ?? '');
+        res.status(200).json({ provider: 'myresoplan', source: 'live_adapter', purchaseOrder });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
   router.post(
     '/integrations/myresoplan/purchase-orders/drafts',
     validateRequest({
