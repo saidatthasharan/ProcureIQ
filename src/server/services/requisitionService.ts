@@ -120,14 +120,13 @@ export class RequisitionService {
     const id = `REQ-${randomUUID()}`;
     const now = new Date().toISOString();
     const code = `REQ-${now.slice(0, 10).replace(/-/g, '')}-${randomUUID().slice(0, 6).toUpperCase()}`;
-    const estimatedTotal = input.lines.reduce((sum, line) => sum + line.quantity * (line.estimatedUnitPrice ?? 0), 0);
     return executeTenantScopedTransaction(this.pool, ctx, { appRole: this.appRole }, async (client) => {
       await client.query(
         `INSERT INTO public.requisitions
           (id, org_id, environment_scope, requisition_code, title, description, business_unit, cost_centre, currency, requested_by, need_by_date, justification, estimated_total, created_at, updated_at)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14)`,
         [id, ctx.orgId, ctx.environmentScope, code, input.title, input.description, input.businessUnit,
-          input.costCentre, input.currency, input.requestedBy, input.needByDate, input.justification, estimatedTotal, now]
+          input.costCentre, input.currency, input.requestedBy, input.needByDate, input.justification, 0, now]
       );
       for (let index = 0; index < input.lines.length; index += 1) {
         const line = input.lines[index]!;
@@ -141,12 +140,19 @@ export class RequisitionService {
         );
       }
       await client.query(
+        `UPDATE public.requisitions SET estimated_total = (
+           SELECT COALESCE(SUM(quantity * estimated_unit_price), 0)
+           FROM public.requisition_lines WHERE requisition_id = $1 AND org_id = $2
+         ) WHERE id = $1 AND org_id = $2`,
+        [id, ctx.orgId]
+      );
+      await client.query(
         `INSERT INTO public.audit_events
           (id, org_id, environment_scope, actor_identity, role_context, category, action_title, target_entity, previous_value, new_value, reason_or_comment, is_compensating_event, created_at)
          VALUES ($1,$2,$3,$4,$5,'INTEGRATION_EVENT','Requisition created','requisition:' || $6,'','draft',$7,FALSE,$8)`,
         [`AUD-${randomUUID()}`, ctx.orgId, ctx.environmentScope, ctx.actorIdentity, ctx.actorRole, id, input.justification, now]
       );
-      return this.getWithinTransaction(client, ctx.orgId, id);
+      return this.getWithinTransaction(client, ctx.orgId, ctx.environmentScope, id);
     });
   }
 
@@ -163,14 +169,14 @@ export class RequisitionService {
         [ctx.orgId, ctx.environmentScope, safeLimit, safeOffset]
       );
       const requisitions: RequisitionRecord[] = [];
-      for (const row of rows.rows) requisitions.push(await this.getWithinTransaction(client, ctx.orgId, row.id));
+      for (const row of rows.rows) requisitions.push(await this.getWithinTransaction(client, ctx.orgId, ctx.environmentScope, row.id));
       return { requisitions, total: Number(count.rows[0]?.total ?? 0) };
     });
   }
 
   async get(ctx: RequestIsolationContext, id: string): Promise<RequisitionRecord> {
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(id)) throw new ApiError(400, 'REQUISITION_ID_INVALID', 'Requisition ID is invalid.');
-    return executeTenantScopedTransaction(this.pool, ctx, { appRole: this.appRole }, (client) => this.getWithinTransaction(client, ctx.orgId, id));
+    return executeTenantScopedTransaction(this.pool, ctx, { appRole: this.appRole }, (client) => this.getWithinTransaction(client, ctx.orgId, ctx.environmentScope, id));
   }
 
   async submit(ctx: RequestIsolationContext, id: string): Promise<RequisitionRecord> {
@@ -199,14 +205,14 @@ export class RequisitionService {
     });
   }
 
-  private async getWithinTransaction(client: { query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<{ rows: T[] }> }, orgId: string, id: string): Promise<RequisitionRecord> {
+  private async getWithinTransaction(client: { query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<{ rows: T[] }> }, orgId: string, environmentScope: RequestIsolationContext['environmentScope'], id: string): Promise<RequisitionRecord> {
     const result = await client.query<{
       id: string; requisition_code: string; title: string; description: string; business_unit: string; cost_centre: string;
       currency: string; requested_by: string; need_by_date: string; justification: string; status: string; estimated_total: string | number;
       submitted_at: string | null; created_at: string; updated_at: string;
     }>(
-      'SELECT * FROM public.requisitions WHERE id=$1 AND org_id=$2 LIMIT 1',
-      [id, orgId]
+      'SELECT * FROM public.requisitions WHERE id=$1 AND org_id=$2 AND environment_scope=$3 LIMIT 1',
+      [id, orgId, environmentScope]
     );
     const row = result.rows[0];
     if (!row) throw new ApiError(404, 'REQUISITION_NOT_FOUND', 'Requisition was not found in this organisation.');
