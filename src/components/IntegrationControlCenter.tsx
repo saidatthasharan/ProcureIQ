@@ -128,6 +128,9 @@ export const IntegrationControlCenter: React.FC<{
   const [invoiceDetail,setInvoiceDetail] = useState<MyResoPlanInvoice|null>(null);
   const [invoiceLoading,setInvoiceLoading] = useState(false);
   const [invoiceError,setInvoiceError] = useState<string|null>(null);
+  const [matchResult,setMatchResult] = useState<any>(null);
+  const [matchLoading,setMatchLoading] = useState(false);
+  const [matchError,setMatchError] = useState<string|null>(null);
 
   const lookupPurchaseOrder = async ()=>{
     const id=purchaseOrderId.trim();
@@ -186,6 +189,22 @@ export const IntegrationControlCenter: React.FC<{
     }catch(error){setInvoiceError(error instanceof Error?error.message:'Could not load invoice detail.');}
     finally{setInvoiceLoading(false);}
   };
+  const runInvoiceMatch = async ()=>{
+    const purchaseOrderId=invoiceDetail?.lines.find(line=>line.purchaseOrderId)?.purchaseOrderId;
+    if(!invoiceDetail||!purchaseOrderId){setMatchError('This invoice does not contain a Purchase Order reference.');return;}
+    setMatchLoading(true);setMatchError(null);setMatchResult(null);
+    try{
+      const response=await fetch('/api/integrations/myresoplan/three-way-match',{
+        method:'POST',headers:{accept:'application/json','content-type':'application/json','x-procureiq-env':'operational'},
+        credentials:'same-origin',body:JSON.stringify({purchaseOrderId,invoiceId:invoiceDetail.id})
+      });
+      const payload=await response.json().catch(()=>({}));
+      if(!response.ok) throw new Error(payload?.error?.message||'Three-way match could not be completed.');
+      setMatchResult(payload.result);
+    }catch(error){setMatchError(error instanceof Error?error.message:'Three-way match failed.');}
+    finally{setMatchLoading(false);}
+  };
+
 
   useEffect(()=>{
     if(mode!=='operational'||selected!=='mycure') return;
@@ -365,7 +384,9 @@ export const IntegrationControlCenter: React.FC<{
                   <div className="flex items-center justify-between gap-2"><div><div className="text-xs font-semibold text-slate-800">Supplier invoices</div><p className="text-[10px] text-slate-500">Read-only invoice intake references · purchase-invoices:read</p></div><button disabled={invoiceLoading} onClick={()=>void loadInvoices()} className="rounded-md border border-slate-200 bg-white px-2 py-1.5 text-[10px] font-semibold text-slate-600 disabled:opacity-50">Load invoices</button></div>
                   {invoiceError&&<div className="text-[10px] text-amber-800">{invoiceError}</div>}
                   {invoices.map(invoice=><button key={invoice.id} onClick={()=>void loadInvoiceDetail(invoice.id)} className="flex w-full items-center justify-between rounded-md border border-slate-200 bg-white p-2 text-left text-[10px]"><span><b>{invoice.id}</b><span className="ml-2 text-slate-500">{invoice.supplierInvoiceNumber||invoice.supplierId}</span></span><span className="text-slate-500">{invoice.docStatus}</span></button>)}
-                  {invoiceDetail&&<div className="rounded-md border border-slate-200 bg-white p-2 text-[10px]"><b>{invoiceDetail.id}</b> · PO {invoiceDetail.lines[0]?.purchaseOrderId||'not linked'} · Receipt {invoiceDetail.lines[0]?.purchaseReceiptId||'not linked'}<div className="mt-1 text-slate-500">Total {invoiceDetail.currency} {Number(invoiceDetail.grandTotal).toLocaleString('en-IN')} · Outstanding {Number(invoiceDetail.outstandingAmount).toLocaleString('en-IN')} · {invoiceDetail.lines.length} lines</div></div>}
+                  {invoiceDetail&&<div className="rounded-md border border-slate-200 bg-white p-2 text-[10px]"><b>{invoiceDetail.id}</b> · PO {invoiceDetail.lines[0]?.purchaseOrderId||'not linked'} · Receipt {invoiceDetail.lines[0]?.purchaseReceiptId||'not linked'}<div className="mt-1 text-slate-500">Total {invoiceDetail.currency} {Number(invoiceDetail.grandTotal).toLocaleString('en-IN')} · Outstanding {Number(invoiceDetail.outstandingAmount).toLocaleString('en-IN')} · {invoiceDetail.lines.length} lines</div><button disabled={matchLoading} onClick={()=>void runInvoiceMatch()} className="mt-2 rounded-md bg-[#6161F5] px-2.5 py-1.5 text-[10px] font-semibold text-white disabled:opacity-50">{matchLoading?'Matching…':'Run three-way match'}</button></div>}
+                  {matchError&&<div className="rounded-md border border-amber-200 bg-amber-50 p-2 text-[10px] text-amber-900">{matchError}</div>}
+                  {matchResult&&<div className="rounded-md border border-slate-200 bg-white p-2 text-[10px]"><div className="flex items-center justify-between"><b>Match result</b><span className="font-semibold uppercase text-slate-700">{matchResult.status}</span></div><div className="mt-1 text-slate-500">{matchResult.matchedLines} matched · {matchResult.varianceLines} variance · {matchResult.blockedLines} blocked</div><div className="mt-1 text-slate-600">Invoice {matchResult.currency} {Number(matchResult.invoiceTotal).toLocaleString('en-IN')} · Expected {Number(matchResult.expectedTotal).toLocaleString('en-IN')} · Variance {Number(matchResult.amountVariance).toLocaleString('en-IN')}</div>{matchResult.lines.map((line:any,index:number)=><div key={index} className="mt-2 border-t border-slate-100 pt-2"><b>{line.itemCode}</b> · {line.status}<div className="text-slate-500">{line.issues.join(' ')||'PO, accepted receipt and invoice quantities/rates are within configured tolerances.'}</div></div>)}</div>}
                 </div>
               </div>
             )}
