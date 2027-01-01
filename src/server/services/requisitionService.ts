@@ -42,6 +42,9 @@ export interface RequisitionRecord {
   submittedAt: string | null;
   createdAt: string;
   updatedAt: string;
+  rfxConversionStatus: 'not_started' | 'converting' | 'completed' | 'failed';
+  rfxEventId: string | null;
+  rfxConvertedAt: string | null;
   lines: Array<RequisitionLineInput & { id: string; lineNumber: number }>;
   approvals: Array<{ id: string; stageOrder: number; requiredRole: string; status: string; approverIdentity: string | null; decidedAt: string | null; comment: string | null }>;
 }
@@ -237,6 +240,76 @@ export class RequisitionService {
   }
 
 
+  async reserveRfxConversion(ctx: RequestIsolationContext, id: string): Promise<{ requisition: RequisitionRecord; rfxCode: string; alreadyCompleted: boolean }> {
+    if (ctx.actorRole !== 'category_buyer' && ctx.actorRole !== 'procurement_head') {
+      throw new ApiError(403, 'REQUISITION_RFX_CONVERSION_FORBIDDEN', 'Only a category buyer or procurement head can convert an approved requisition to RFx.');
+    }
+    return executeTenantScopedTransaction(this.pool, ctx, { appRole: this.appRole }, async (client) => {
+      const locked = await client.query<{ status: string; rfx_conversion_status: string; rfx_event_id: string | null }>(
+        'SELECT status,rfx_conversion_status,rfx_event_id FROM public.requisitions WHERE id=$1 AND org_id=$2 AND environment_scope=$3 FOR UPDATE',
+        [id, ctx.orgId, ctx.environmentScope]
+      );
+      const row = locked.rows[0];
+      if (!row) throw new ApiError(404, 'REQUISITION_NOT_FOUND', 'Requisition was not found in this organisation and environment.');
+      if (row.status !== 'approved' && row.status !== 'converted_to_rfx') {
+        throw new ApiError(409, 'REQUISITION_NOT_APPROVED', 'Only a fully approved requisition can be converted to an RFx event.');
+      }
+      const rfxCode = row.rfx_event_id ? row.rfx_event_id.replace(/^RFX-/, '') : `MS-REQ-${id.replace(/[^A-Za-z0-9]/g, '').toUpperCase()}`;
+      if (row.rfx_conversion_status === 'completed' || row.status === 'converted_to_rfx') {
+        return { requisition: await this.getWithinTransaction(client, ctx.orgId, ctx.environmentScope, id), rfxCode, alreadyCompleted: true };
+      }
+      if (row.rfx_conversion_status === 'converting') {
+        return { requisition: await this.getWithinTransaction(client, ctx.orgId, ctx.environmentScope, id), rfxCode, alreadyCompleted: false };
+      }
+      const rfxEventId = `RFX-${rfxCode}`;
+      await client.query(
+        "UPDATE public.requisitions SET rfx_conversion_status='converting',rfx_event_id=$1,updated_at=NOW() WHERE id=$2 AND org_id=$3 AND environment_scope=$4",
+        [rfxEventId, id, ctx.orgId, ctx.environmentScope]
+      );
+      await client.query(
+        `INSERT INTO public.audit_events
+          (id,org_id,environment_scope,actor_identity,role_context,category,action_title,target_entity,previous_value,new_value,reason_or_comment,is_compensating_event,created_at)
+         VALUES ($1,$2,$3,$4,$5,'INTEGRATION_EVENT','Requisition RFx conversion reserved','requisition:' || $6,'approved','converting','Deterministic RFx identity reserved; retry-safe conversion started.',FALSE,NOW())`,
+        [`AUD-${randomUUID()}`, ctx.orgId, ctx.environmentScope, ctx.actorIdentity, ctx.actorRole, id]
+      );
+      return { requisition: await this.getWithinTransaction(client, ctx.orgId, ctx.environmentScope, id), rfxCode, alreadyCompleted: false };
+    });
+  }
+
+  async completeRfxConversion(ctx: RequestIsolationContext, id: string, rfxEventId: string): Promise<RequisitionRecord> {
+    return executeTenantScopedTransaction(this.pool, ctx, { appRole: this.appRole }, async (client) => {
+      const current = await client.query<{ status: string; rfx_event_id: string | null; rfx_conversion_status: string }>(
+        'SELECT status,rfx_event_id,rfx_conversion_status FROM public.requisitions WHERE id=$1 AND org_id=$2 AND environment_scope=$3 FOR UPDATE',
+        [id, ctx.orgId, ctx.environmentScope]
+      );
+      const row = current.rows[0];
+      if (!row) throw new ApiError(404, 'REQUISITION_NOT_FOUND', 'Requisition was not found in this organisation and environment.');
+      if (row.rfx_event_id !== rfxEventId || !['converting','completed'].includes(row.rfx_conversion_status)) {
+        throw new ApiError(409, 'REQUISITION_RFX_CONVERSION_STATE_CONFLICT', 'The RFx identity does not match the reserved conversion.');
+      }
+      await client.query(
+        "UPDATE public.requisitions SET status='converted_to_rfx',rfx_conversion_status='completed',rfx_converted_at=COALESCE(rfx_converted_at,NOW()),updated_at=NOW() WHERE id=$1 AND org_id=$2 AND environment_scope=$3",
+        [id, ctx.orgId, ctx.environmentScope]
+      );
+      await client.query(
+        `INSERT INTO public.audit_events
+          (id,org_id,environment_scope,actor_identity,role_context,category,action_title,target_entity,previous_value,new_value,reason_or_comment,is_compensating_event,created_at)
+         VALUES ($1,$2,$3,$4,$5,'INTEGRATION_EVENT','Requisition converted to RFx','requisition:' || $6,'approved','converted_to_rfx',$7,FALSE,NOW())`,
+        [`AUD-${randomUUID()}`, ctx.orgId, ctx.environmentScope, ctx.actorIdentity, ctx.actorRole, id, `Linked to ${rfxEventId}.`]
+      );
+      return this.getWithinTransaction(client, ctx.orgId, ctx.environmentScope, id);
+    });
+  }
+
+  async failRfxConversion(ctx: RequestIsolationContext, id: string): Promise<void> {
+    await executeTenantScopedTransaction(this.pool, ctx, { appRole: this.appRole }, async (client) => {
+      await client.query(
+        "UPDATE public.requisitions SET rfx_conversion_status='failed',updated_at=NOW() WHERE id=$1 AND org_id=$2 AND environment_scope=$3 AND rfx_conversion_status='converting'",
+        [id, ctx.orgId, ctx.environmentScope]
+      );
+    });
+  }
+
   async decideApproval(ctx: RequestIsolationContext, id: string, decision: 'approve' | 'reject', comment = ''): Promise<RequisitionRecord> {
     if (ctx.actorRole !== 'procurement_head' && ctx.actorRole !== 'finance_controller') {
       throw new ApiError(403, 'REQUISITION_APPROVAL_ROLE_FORBIDDEN', 'Only the assigned procurement or finance approver can decide this stage.');
@@ -292,8 +365,9 @@ export class RequisitionService {
       id: string; requisition_code: string; title: string; description: string; business_unit: string; cost_centre: string;
       currency: string; requested_by: string; need_by_date: string; justification: string; status: string; estimated_total: string | number;
       submitted_at: string | null; created_at: string; updated_at: string;
+      rfx_conversion_status: 'not_started' | 'converting' | 'completed' | 'failed'; rfx_event_id: string | null; rfx_converted_at: string | null;
     }>(
-      'SELECT id,requisition_code,title,description,business_unit,cost_centre,currency,requested_by,need_by_date::text AS need_by_date,justification,status,estimated_total,submitted_at,created_at,updated_at FROM public.requisitions WHERE id=$1 AND org_id=$2 AND environment_scope=$3 LIMIT 1',
+      'SELECT id,requisition_code,title,description,business_unit,cost_centre,currency,requested_by,need_by_date::text AS need_by_date,justification,status,estimated_total,submitted_at,created_at,updated_at,rfx_conversion_status,rfx_event_id,rfx_converted_at FROM public.requisitions WHERE id=$1 AND org_id=$2 AND environment_scope=$3 LIMIT 1',
       [id, orgId, environmentScope]
     );
     const row = result.rows[0];
@@ -312,6 +386,8 @@ export class RequisitionService {
       justification: row.justification, status: row.status, estimatedTotal: Number(row.estimated_total),
       submittedAt: row.submitted_at ? String(row.submitted_at) : null,
       createdAt: String(row.created_at), updatedAt: String(row.updated_at),
+      rfxConversionStatus: row.rfx_conversion_status ?? 'not_started', rfxEventId: row.rfx_event_id ?? null,
+      rfxConvertedAt: row.rfx_converted_at ? String(row.rfx_converted_at) : null,
       approvals: (await client.query<{ id: string; stage_order: number; required_role: string; status: string; approver_identity: string | null; decided_at: string | null; comment: string | null }>(
         'SELECT id,stage_order,required_role,status,approver_identity,decided_at,comment FROM public.requisition_approval_stages WHERE requisition_id=$1 AND org_id=$2 AND environment_scope=$3 ORDER BY stage_order',
         [id, orgId, environmentScope]
