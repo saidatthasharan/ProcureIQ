@@ -97,3 +97,59 @@ describe('MySource MyResoPlan adapter client', () => {
     );
   });
 });
+
+test("supplier catalogue read uses the suppliers:read scope and tenant-bound adapter", async () => {
+  let token = '';
+  const fetchMock = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    token = new Headers(init?.headers).get('authorization') ?? '';
+    return new Response(JSON.stringify({
+      data: [{ id: 'SUP-001', name: 'Acme Packaging', type: 'Company', group: 'Raw Material', country: 'India', disabled: false }],
+      limit: 20, offset: 0,
+    }), { status: 200 });
+  }) as typeof fetch;
+  const client = new MyResoPlanAdapterClient(config, fetchMock);
+  const page = await client.listSuppliers(context);
+  assert.equal(page.data[0]?.id, 'SUP-001');
+  const claims = decodeToken(token.replace(/^Bearer /, '')).payload;
+  assert.equal(claims.scope, 'suppliers:read');
+  assert.equal(claims.tenant_id, 'tenant-a');
+});
+
+test("draft purchase-order handoff uses purchase-orders:write and a stable idempotency key", async () => {
+  let token = '';
+  let idempotency = '';
+  let body = '';
+  const fetchMock = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    token = headers.get('authorization') ?? '';
+    idempotency = headers.get('idempotency-key') ?? '';
+    body = String(init?.body ?? '');
+    return new Response(JSON.stringify({
+      id: 'PUR-ORD-0001', supplierId: 'SUP-001', status: 'Draft', docStatus: 'draft',
+      scheduleDate: '2027-02-01', grandTotal: 1250, lines: [],
+    }), { status: 201 });
+  }) as typeof fetch;
+  const client = new MyResoPlanAdapterClient(config, fetchMock);
+  const result = await client.createDraftPurchaseOrder(context, {
+    supplierId: 'SUP-001',
+    scheduleDate: '2027-02-01',
+    lines: [{ itemCode: 'ITEM-001', qty: 100, rate: 12.5 }],
+  }, 'mysource-test-po-001');
+  assert.equal(result.purchaseOrder.docStatus, 'draft');
+  assert.equal(idempotency, 'mysource-test-po-001');
+  assert.equal(JSON.parse(body).supplierId, 'SUP-001');
+  assert.equal(decodeToken(token.replace(/^Bearer /, '')).payload.scope, 'purchase-orders:write');
+});
+
+test("draft purchase-order handoff is blocked in sandbox before any outbound request", async () => {
+  let calls = 0;
+  const fetchMock = (async () => { calls += 1; return new Response('{}'); }) as typeof fetch;
+  const client = new MyResoPlanAdapterClient(config, fetchMock);
+  await assert.rejects(
+    () => client.createDraftPurchaseOrder({ ...context, environmentScope: 'sandbox' }, {
+      supplierId: 'SUP-001', scheduleDate: '2027-02-01', lines: [{ itemCode: 'ITEM-001', qty: 1 }],
+    }, 'mysource-test-po-002'),
+    (error: unknown) => error instanceof ApiError && error.code === 'MYRESOPLAN_LIVE_WRITE_BLOCKED',
+  );
+  assert.equal(calls, 0);
+});
