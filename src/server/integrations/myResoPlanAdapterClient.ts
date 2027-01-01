@@ -17,7 +17,7 @@ export interface MyResoPlanItemPage {
 }
 export interface MyResoPlanSupplier { id: string; name: string; type: string; group: string; country: string; disabled: boolean; }
 export interface MyResoPlanSupplierPage { data: MyResoPlanSupplier[]; limit: number; offset: number; }
-export interface MyResoPlanDraftPurchaseOrder { id: string; supplierId: string; status: string; docStatus: 'draft' | 'submitted' | 'cancelled'; scheduleDate: string; grandTotal: number; lines: Array<{itemCode:string;qty:number;rate:number;amount:number;warehouse?:string}>; }
+export interface MyResoPlanDraftPurchaseOrder { id: string; supplierId: string; status: string; docStatus: 'draft' | 'submitted' | 'cancelled'; scheduleDate: string; grandTotal: number; lines: Array<{lineId?:string;itemCode:string;qty:number;rate:number;amount:number;warehouse?:string}>; }
 export interface MyResoPlanPurchaseReceipt {
   id: string;
   supplierId: string;
