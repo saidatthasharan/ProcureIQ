@@ -1682,7 +1682,7 @@ describe('Phase F.1 Reconciliation & Phase F.2 — Relational Schema Migrations,
       };
 
       assert.equal(report.valid, true);
-      assert.equal(report.migrationsCount, 2);
+      assert.equal(report.migrationsCount, 3);
       assert.equal(report.totalTablesDefined, 28);
       assert.deepEqual(report.missingDomainTables, []);
       assert.equal(report.totalRlsTablesProtected, 28);
