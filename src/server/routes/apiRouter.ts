@@ -406,8 +406,16 @@ export function createApiRouter(
           }
         } catch (lookupError) {
           if (!(lookupError instanceof ApiError) || lookupError.code !== 'RFX_NOT_FOUND') throw lookupError;
-          const created = await f2Service.createRfxEvent(ctx, conversionInput);
-          rfx = created.rfx;
+          try {
+            const created = await f2Service.createRfxEvent(ctx, conversionInput);
+            rfx = created.rfx;
+          } catch (createError) {
+            if (!(createError instanceof ApiError) || createError.code !== 'RFX_ALREADY_EXISTS') throw createError;
+            rfx = await f2Service.getRfxEventOrThrow(ctx, rfxId);
+            if (rfx.code !== reservation.rfxCode || !rfx.commercialTerms.scopeSummary.includes(provenance)) {
+              throw new ApiError(409, 'REQUISITION_RFX_IDENTITY_COLLISION', 'The concurrently created RFx does not match this requisition conversion.');
+            }
+          }
         }
         if (rfx.lineItems.length !== requisition.lines.length) {
           throw new ApiError(409, 'REQUISITION_RFX_LINEAGE_MISMATCH', 'The existing RFx does not contain the expected requisition line count.');
