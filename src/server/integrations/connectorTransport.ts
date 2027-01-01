@@ -133,7 +133,7 @@ export class ConnectorHttpTransport {
     if (parsed.protocol !== 'https:') {
       throw new ApiError(500, 'CONNECTOR_BASE_URL_INSECURE', 'Live connector base URLs must use HTTPS.');
     }
-    if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    if (parsed.username || parsed.password || parsed.search || parsed.hash || ['localhost', '127.0.0.1', '::1', '0.0.0.0'].includes(parsed.hostname.toLowerCase()) || parsed.hostname.toLowerCase().endsWith('.localhost') || parsed.hostname.toLowerCase().endsWith('.local')) {
       throw new ApiError(500, 'CONNECTOR_BASE_URL_INVALID', 'Connector base URL must not contain credentials, query parameters or fragments.');
     }
     this.#baseUrl = parsed;
@@ -141,14 +141,14 @@ export class ConnectorHttpTransport {
   }
 
   async request(path: string, accessToken: string, init: RequestInit = {}): Promise<Response> {
-    if (!path.startsWith('/') || path.startsWith('//') || path.includes('..')) {
+    if (!path.startsWith('/') || path.startsWith('//') || path.includes('..') || path.includes('\\\\')) {
       throw new ApiError(400, 'CONNECTOR_PATH_INVALID', 'Connector API path must be an absolute path within the configured provider base URL.');
     }
     if (!accessToken.trim()) {
       throw new ApiError(401, 'CONNECTOR_TOKEN_MISSING', 'A server-side access token is required.');
     }
     const target = new URL(path, this.#baseUrl);
-    if (target.origin !== this.#baseUrl.origin || !target.pathname.startsWith(this.#baseUrl.pathname)) {
+    const basePath = this.#baseUrl.pathname.replace(/\\/+$/, '');\n    if (target.origin !== this.#baseUrl.origin || !(target.pathname === basePath || target.pathname.startsWith(basePath + '/'))) {
       throw new ApiError(400, 'CONNECTOR_PATH_INVALID', 'Connector request attempted to leave the configured provider base path.');
     }
     try {
