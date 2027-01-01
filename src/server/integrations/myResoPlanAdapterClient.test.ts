@@ -115,6 +115,41 @@ it("supplier catalogue read uses the suppliers:read scope and tenant-bound adapt
   assert.equal(claims.tenant_id, 'tenant-a');
 });
 
+it("purchase-order lookup uses purchase-orders:read and validates the tenant-scoped adapter response", async () => {
+  let requestedUrl = '';
+  let token = '';
+  const fetchMock = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    requestedUrl = String(input);
+    token = new Headers(init?.headers).get('authorization') ?? '';
+    return new Response(JSON.stringify({
+      id: 'PUR-ORD-0001', supplierId: 'SUP-001', status: 'Draft', docStatus: 'draft',
+      scheduleDate: '2027-02-01', grandTotal: 1250,
+      lines: [{ itemCode: 'ITEM-001', qty: 100, rate: 12.5, amount: 1250 }],
+    }), { status: 200 });
+  }) as typeof fetch;
+  const client = new MyResoPlanAdapterClient(config, fetchMock);
+  const order = await client.getPurchaseOrder(context, 'PUR-ORD-0001');
+  assert.equal(order.id, 'PUR-ORD-0001');
+  assert.equal(requestedUrl, 'https://erp-adapter.example.test/erp/v1/purchase-orders/PUR-ORD-0001');
+  assert.equal(decodeToken(token.replace(/^Bearer /, '')).payload.scope, 'purchase-orders:read');
+  assert.equal(decodeToken(token.replace(/^Bearer /, '')).payload.tenant_id, 'tenant-a');
+});
+
+it("purchase-order lookup rejects unsafe IDs and blocks sandbox before outbound requests", async () => {
+  let calls = 0;
+  const fetchMock = (async () => { calls += 1; return new Response('{}'); }) as typeof fetch;
+  const client = new MyResoPlanAdapterClient(config, fetchMock);
+  await assert.rejects(
+    () => client.getPurchaseOrder(context, '../other-tenant'),
+    (error: unknown) => error instanceof ApiError && error.code === 'MYRESOPLAN_PURCHASE_ORDER_ID_INVALID',
+  );
+  await assert.rejects(
+    () => client.getPurchaseOrder({ ...context, environmentScope: 'sandbox' }, 'PUR-ORD-0001'),
+    (error: unknown) => error instanceof ApiError && error.code === 'MYRESOPLAN_LIVE_READ_BLOCKED',
+  );
+  assert.equal(calls, 0);
+});
+
 it("draft purchase-order handoff uses purchase-orders:write and a stable idempotency key", async () => {
   let token = '';
   let idempotency = '';
