@@ -59,6 +59,7 @@ import {
 } from '../../types/sandbox.ts';
 import { RagRetrievalMode } from '../../types/ragLab.ts';
 import { getConnectorReadiness, getConnectorReadinessById } from '../integrations/connectorRegistry.ts';
+import { MyResoPlanAdapterClient } from '../integrations/myResoPlanAdapterClient.ts';
 
 const VALID_ROLES: ProcurementRole[] = [
   'category_buyer',
@@ -1390,6 +1391,33 @@ export function createApiRouter(
       next(err);
     }
   });
+
+  router.get(
+    '/integrations/myresoplan/items',
+    validateRequest({ source: 'query', allowedKeys: ['search', 'limit', 'offset'] }),
+    async (req, res, next) => {
+      try {
+        const ctx = req.isolationContext;
+        if (!ctx) throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+        if (ctx.environmentScope !== 'operational') {
+          throw new ApiError(403, 'MYRESOPLAN_LIVE_READ_BLOCKED', 'Live MyResoPlan reads are disabled outside the operational environment.');
+        }
+        const client = MyResoPlanAdapterClient.fromEnvironment();
+        const page = await client.listItems({
+          orgId: ctx.orgId,
+          environmentScope: ctx.environmentScope,
+          actorIdentity: ctx.actorIdentity,
+        }, {
+          search: typeof req.query.search === 'string' ? req.query.search : undefined,
+          limit: req.query.limit === undefined ? 20 : Number(req.query.limit),
+          offset: req.query.offset === undefined ? 0 : Number(req.query.offset),
+        });
+        res.status(200).json({ provider: 'myresoplan', source: 'live_adapter', ...page });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
 
   router.post('/integrations/connectors/:connectorId/sandbox-test', (req, res, next) => {
     try {
