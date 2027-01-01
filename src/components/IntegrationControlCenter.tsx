@@ -19,7 +19,7 @@ type Connector = {
 };
 
 const CONNECTORS: Connector[] = [
-  {id:'myresoplan',name:'MyResoPlan',category:'MyMark',purpose:'Supplier, item, cost-centre, budget and draft purchase-order handoff.',status:'adapter-ready',auth:'Private adapter / service identity',scopes:['supplier:read','item:read','budget:read','purchase-order:draft'],direction:'Bidirectional',priority:'P0'},
+  {id:'myresoplan',name:'MyResoPlan',category:'MyMark',purpose:'Supplier/item references, draft purchase-order handoff, goods receipt and supplier invoice reconciliation.',status:'adapter-ready',auth:'Private adapter / service identity',scopes:['suppliers:read','items:read','purchase-orders:read','purchase-orders:write','purchase-receipts:read','purchase-invoices:read'],direction:'Bidirectional',priority:'P0'},
   {id:'mycure',name:'MyCuRe',category:'MyMark',purpose:'Supplier organisation and contact directory from MyCuRe CRM.',status:'credential-required',auth:'Private HS256 service identity',scopes:['suppliers:read'],direction:'Inbound',priority:'P0'},
   {id:'sap_s4hana',name:'SAP S/4HANA',category:'ERP & Procurement',purpose:'Business partners, materials, requisitions, RFQs, purchase orders and invoices.',status:'planned',auth:'OAuth 2.0 / mTLS',scopes:['BusinessPartner','Material','PurchaseRequisition','PurchaseOrder'],direction:'Bidirectional',priority:'P1'},
   {id:'oracle_fusion',name:'Oracle Fusion Cloud',category:'ERP & Procurement',purpose:'Suppliers, procurement requisitions, sourcing negotiations and purchase orders.',status:'planned',auth:'OAuth 2.0',scopes:['Supplier','Requisition','Negotiation','PurchaseOrder'],direction:'Bidirectional',priority:'P1'},
@@ -49,6 +49,17 @@ type MyResoPlanPurchaseOrder = {
   id: string; supplierId: string; status: string; docStatus: 'draft'|'submitted'|'cancelled';
   scheduleDate: string; grandTotal: number;
   lines: Array<{itemCode:string;qty:number;rate:number;amount:number;warehouse?:string}>;
+};
+type MyResoPlanReceipt = {
+  id: string; supplierId: string; purchaseOrderId: string | null; status: string;
+  docStatus: 'draft'|'submitted'|'cancelled'; postingDate: string; currency: string; grandTotal: number;
+  lines: Array<{itemCode:string;quantity:number;rejectedQuantity:number;warehouse?:string;purchaseOrderId?:string|null;purchaseOrderLineId?:string|null}>;
+};
+type MyResoPlanInvoice = {
+  id: string; supplierId: string; supplierInvoiceNumber: string | null; supplierInvoiceDate: string | null;
+  postingDate: string; dueDate: string; status: string; docStatus: 'draft'|'submitted'|'cancelled';
+  currency: string; grandTotal: number; outstandingAmount: number;
+  lines: Array<{itemCode:string;quantity:number;rate:number;amount:number;purchaseOrderId?:string|null;purchaseReceiptId?:string|null;purchaseOrderLineId?:string|null}>;
 };
 type MyCuReSupplier = {
   id: string;
@@ -109,6 +120,17 @@ export const IntegrationControlCenter: React.FC<{
   const [purchaseOrder,setPurchaseOrder] = useState<MyResoPlanPurchaseOrder|null>(null);
   const [purchaseOrderLoading,setPurchaseOrderLoading] = useState(false);
   const [purchaseOrderError,setPurchaseOrderError] = useState<string|null>(null);
+  const [receipts,setReceipts] = useState<Array<Omit<MyResoPlanReceipt,'lines'>>>([]);
+  const [receiptDetail,setReceiptDetail] = useState<MyResoPlanReceipt|null>(null);
+  const [receiptLoading,setReceiptLoading] = useState(false);
+  const [receiptError,setReceiptError] = useState<string|null>(null);
+  const [invoices,setInvoices] = useState<Array<Omit<MyResoPlanInvoice,'lines'>>>([]);
+  const [invoiceDetail,setInvoiceDetail] = useState<MyResoPlanInvoice|null>(null);
+  const [invoiceLoading,setInvoiceLoading] = useState(false);
+  const [invoiceError,setInvoiceError] = useState<string|null>(null);
+  const [matchResult,setMatchResult] = useState<any>(null);
+  const [matchLoading,setMatchLoading] = useState(false);
+  const [matchError,setMatchError] = useState<string|null>(null);
 
   const lookupPurchaseOrder = async ()=>{
     const id=purchaseOrderId.trim();
@@ -126,6 +148,63 @@ export const IntegrationControlCenter: React.FC<{
       setPurchaseOrderError(error instanceof Error?error.message:'Could not retrieve purchase order.');
     }finally{setPurchaseOrderLoading(false);}
   };
+
+  const loadReceipts = async ()=>{
+    setReceiptLoading(true);setReceiptError(null);
+    try{
+      const response=await fetch('/api/integrations/myresoplan/purchase-receipts?limit=20&offset=0',{headers:{accept:'application/json','x-procureiq-env':'operational'},credentials:'same-origin'});
+      const payload=await response.json().catch(()=>({}));
+      if(!response.ok) throw new Error(payload?.error?.message||'Purchase receipt list is unavailable.');
+      setReceipts(Array.isArray(payload.data)?payload.data:[]);
+    }catch(error){setReceiptError(error instanceof Error?error.message:'Could not load receipts.');}
+    finally{setReceiptLoading(false);}
+  };
+  const loadReceiptDetail = async (id:string)=>{
+    setReceiptLoading(true);setReceiptError(null);
+    try{
+      const response=await fetch(`/api/integrations/myresoplan/purchase-receipts/${encodeURIComponent(id)}`,{headers:{accept:'application/json','x-procureiq-env':'operational'},credentials:'same-origin'});
+      const payload=await response.json().catch(()=>({}));
+      if(!response.ok) throw new Error(payload?.error?.message||'Purchase receipt detail is unavailable.');
+      setReceiptDetail(payload.receipt as MyResoPlanReceipt);
+    }catch(error){setReceiptError(error instanceof Error?error.message:'Could not load receipt detail.');}
+    finally{setReceiptLoading(false);}
+  };
+  const loadInvoices = async ()=>{
+    setInvoiceLoading(true);setInvoiceError(null);
+    try{
+      const response=await fetch('/api/integrations/myresoplan/purchase-invoices?limit=20&offset=0',{headers:{accept:'application/json','x-procureiq-env':'operational'},credentials:'same-origin'});
+      const payload=await response.json().catch(()=>({}));
+      if(!response.ok) throw new Error(payload?.error?.message||'Supplier invoice list is unavailable.');
+      setInvoices(Array.isArray(payload.data)?payload.data:[]);
+    }catch(error){setInvoiceError(error instanceof Error?error.message:'Could not load invoices.');}
+    finally{setInvoiceLoading(false);}
+  };
+  const loadInvoiceDetail = async (id:string)=>{
+    setInvoiceLoading(true);setInvoiceError(null);
+    try{
+      const response=await fetch(`/api/integrations/myresoplan/purchase-invoices/${encodeURIComponent(id)}`,{headers:{accept:'application/json','x-procureiq-env':'operational'},credentials:'same-origin'});
+      const payload=await response.json().catch(()=>({}));
+      if(!response.ok) throw new Error(payload?.error?.message||'Supplier invoice detail is unavailable.');
+      setInvoiceDetail(payload.invoice as MyResoPlanInvoice);
+    }catch(error){setInvoiceError(error instanceof Error?error.message:'Could not load invoice detail.');}
+    finally{setInvoiceLoading(false);}
+  };
+  const runInvoiceMatch = async ()=>{
+    const purchaseOrderId=invoiceDetail?.lines.find(line=>line.purchaseOrderId)?.purchaseOrderId;
+    if(!invoiceDetail||!purchaseOrderId){setMatchError('This invoice does not contain a Purchase Order reference.');return;}
+    setMatchLoading(true);setMatchError(null);setMatchResult(null);
+    try{
+      const response=await fetch('/api/integrations/myresoplan/three-way-match',{
+        method:'POST',headers:{accept:'application/json','content-type':'application/json','x-procureiq-env':'operational'},
+        credentials:'same-origin',body:JSON.stringify({purchaseOrderId,invoiceId:invoiceDetail.id})
+      });
+      const payload=await response.json().catch(()=>({}));
+      if(!response.ok) throw new Error(payload?.error?.message||'Three-way match could not be completed.');
+      setMatchResult(payload.result);
+    }catch(error){setMatchError(error instanceof Error?error.message:'Three-way match failed.');}
+    finally{setMatchLoading(false);}
+  };
+
 
   useEffect(()=>{
     if(mode!=='operational'||selected!=='mycure') return;
@@ -291,6 +370,24 @@ export const IntegrationControlCenter: React.FC<{
                     <div className="mt-2 border-t border-slate-100 pt-2 text-[10px] text-slate-500">Total: {Number(purchaseOrder.grandTotal).toLocaleString('en-IN',{maximumFractionDigits:2})} · Read-only; no submit or update action.</div>
                   </div>
                 )}
+              </div>
+            )}
+            {mode==='operational'&&current.id==='myresoplan'&&(
+              <div className="grid gap-3">
+                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2"><div><div className="text-xs font-semibold text-slate-800">Goods receipts</div><p className="text-[10px] text-slate-500">Read-only ERP receipt register · purchase-receipts:read</p></div><button disabled={receiptLoading} onClick={()=>void loadReceipts()} className="rounded-md border border-slate-200 bg-white px-2 py-1.5 text-[10px] font-semibold text-slate-600 disabled:opacity-50">Load receipts</button></div>
+                  {receiptError&&<div className="text-[10px] text-amber-800">{receiptError}</div>}
+                  {receipts.map(receipt=><button key={receipt.id} onClick={()=>void loadReceiptDetail(receipt.id)} className="flex w-full items-center justify-between rounded-md border border-slate-200 bg-white p-2 text-left text-[10px]"><span><b>{receipt.id}</b><span className="ml-2 text-slate-500">{receipt.supplierId} · {receipt.postingDate}</span></span><span className="text-slate-500">{receipt.docStatus}</span></button>)}
+                  {receiptDetail&&<div className="rounded-md border border-slate-200 bg-white p-2 text-[10px]"><b>{receiptDetail.id}</b> · PO {receiptDetail.purchaseOrderId||'not linked'} · {receiptDetail.lines.length} lines<div className="mt-1 text-slate-500">{receiptDetail.lines.map(line=>`${line.itemCode}: ${line.quantity} received, ${line.rejectedQuantity} rejected`).join(' · ')}</div></div>}
+                </div>
+                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2"><div><div className="text-xs font-semibold text-slate-800">Supplier invoices</div><p className="text-[10px] text-slate-500">Read-only invoice intake references · purchase-invoices:read</p></div><button disabled={invoiceLoading} onClick={()=>void loadInvoices()} className="rounded-md border border-slate-200 bg-white px-2 py-1.5 text-[10px] font-semibold text-slate-600 disabled:opacity-50">Load invoices</button></div>
+                  {invoiceError&&<div className="text-[10px] text-amber-800">{invoiceError}</div>}
+                  {invoices.map(invoice=><button key={invoice.id} onClick={()=>void loadInvoiceDetail(invoice.id)} className="flex w-full items-center justify-between rounded-md border border-slate-200 bg-white p-2 text-left text-[10px]"><span><b>{invoice.id}</b><span className="ml-2 text-slate-500">{invoice.supplierInvoiceNumber||invoice.supplierId}</span></span><span className="text-slate-500">{invoice.docStatus}</span></button>)}
+                  {invoiceDetail&&<div className="rounded-md border border-slate-200 bg-white p-2 text-[10px]"><b>{invoiceDetail.id}</b> · PO {invoiceDetail.lines[0]?.purchaseOrderId||'not linked'} · Receipt {invoiceDetail.lines[0]?.purchaseReceiptId||'not linked'}<div className="mt-1 text-slate-500">Total {invoiceDetail.currency} {Number(invoiceDetail.grandTotal).toLocaleString('en-IN')} · Outstanding {Number(invoiceDetail.outstandingAmount).toLocaleString('en-IN')} · {invoiceDetail.lines.length} lines</div><button disabled={matchLoading} onClick={()=>void runInvoiceMatch()} className="mt-2 rounded-md bg-[#6161F5] px-2.5 py-1.5 text-[10px] font-semibold text-white disabled:opacity-50">{matchLoading?'Matching…':'Run three-way match'}</button></div>}
+                  {matchError&&<div className="rounded-md border border-amber-200 bg-amber-50 p-2 text-[10px] text-amber-900">{matchError}</div>}
+                  {matchResult&&<div className="rounded-md border border-slate-200 bg-white p-2 text-[10px]"><div className="flex items-center justify-between"><b>Match result</b><span className="font-semibold uppercase text-slate-700">{matchResult.status}</span></div><div className="mt-1 text-slate-500">{matchResult.matchedLines} matched · {matchResult.varianceLines} variance · {matchResult.blockedLines} blocked</div><div className="mt-1 text-slate-600">Invoice {matchResult.currency} {Number(matchResult.invoiceTotal).toLocaleString('en-IN')} · Expected {Number(matchResult.expectedTotal).toLocaleString('en-IN')} · Variance {Number(matchResult.amountVariance).toLocaleString('en-IN')}</div>{matchResult.lines.map((line:any,index:number)=><div key={index} className="mt-2 border-t border-slate-100 pt-2"><b>{line.itemCode}</b> · {line.status}<div className="text-slate-500">{line.issues.join(' ')||'PO, accepted receipt and invoice quantities/rates are within configured tolerances.'}</div></div>)}</div>}
+                </div>
               </div>
             )}
             {mode==='operational'&&current.id==='mycure'&&(

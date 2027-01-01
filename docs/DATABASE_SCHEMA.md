@@ -143,3 +143,15 @@ Programmatic verification of these migrations is available at runtime via `GET /
     EXECUTE FUNCTION public.prevent_audit_event_mutation();
     ```
     Any attempt to `UPDATE` or `DELETE` a row in `public.audit_events` raises SQLSTATE `55000` (`AUDIT_LEDGER_IMMUTABLE`). Corrections must be recorded as new rows with `is_compensating_event = TRUE`.
+
+
+## MySource Standalone Requisition Intake — Migration 0003
+
+Migration `0003_mysource_requisition_intake.sql` adds:
+- `public.requisitions`: tenant- and environment-scoped requisition header, unique requisition code, requester, business unit, cost centre, need-by date, justification, currency, estimated total and controlled lifecycle status.
+- `public.requisition_lines`: line-level item reference, description, category, quantity, UOM, estimated price, currency and requested date.
+- Composite tenant foreign key from requisition lines to their parent requisition.
+- Forced RLS and role-gated create/update policies; read access is tenant-scoped.
+- Supporting indexes and least-privilege grants for `procureiq_app`.
+
+The first API slice supports draft creation, paginated listing, detail reads and draft-to-submitted transition. Submission is not approval: requisition approval policy and workflow are a subsequent delivery slice. No ERP connector is required for standalone intake.

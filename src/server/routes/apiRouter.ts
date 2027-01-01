@@ -61,6 +61,9 @@ import { RagRetrievalMode } from '../../types/ragLab.ts';
 import { getConnectorReadiness, getConnectorReadinessById } from '../integrations/connectorRegistry.ts';
 import { MyResoPlanAdapterClient } from '../integrations/myResoPlanAdapterClient.ts';
 import { MyCuReSupplierClient } from '../integrations/myCuReSupplierClient.ts';
+import { IPostgresPool } from '../database/postgresClient.ts';
+import { RequisitionService, buildRequisitionRfxConversionInput, validateCreateRequisitionInput } from '../services/requisitionService.ts';
+import { runThreeWayMatch } from '../services/threeWayMatchService.ts';
 
 const VALID_ROLES: ProcurementRole[] = [
   'category_buyer',
@@ -153,7 +156,9 @@ export function createApiRouter(
   sandboxService?: SandboxService,
   storageRegistry?: StorageBoundaryRegistry,
   f2Service?: PhaseF2ProcurementService,
-  f2Repositories?: IPhaseF2RepositoryRegistry
+  f2Repositories?: IPhaseF2RepositoryRegistry,
+  pgPool?: IPostgresPool,
+  appRole = 'procureiq_app'
 ): Router {
   const router = Router();
 
@@ -301,6 +306,135 @@ export function createApiRouter(
       }
     }
   );
+
+  // MySource standalone procurement — requisition intake and lifecycle.
+  if (pgPool) {
+    const requisitionService = new RequisitionService(pgPool, appRole);
+    router.get(
+      '/requisitions',
+      validateRequest({ source: 'query', allowedKeys: ['limit', 'offset'] }),
+      async (req, res, next) => {
+        try {
+          const ctx = req.isolationContext;
+          if (!ctx) throw new ApiError(401, 'REQUISITION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+          const limit = req.query.limit === undefined ? 50 : Number(req.query.limit);
+          const offset = req.query.offset === undefined ? 0 : Number(req.query.offset);
+          if (!Number.isInteger(limit) || !Number.isInteger(offset) || limit < 1 || offset < 0) {
+            throw new ApiError(400, 'REQUISITION_PAGINATION_INVALID', 'limit and offset must be non-negative integers; limit must be at least one.');
+          }
+          res.status(200).json(await requisitionService.list(ctx, limit, offset));
+        } catch (err) { next(err); }
+      }
+    );
+
+    router.post(
+      '/requisitions',
+      validateRequest({ source: 'body', requiredKeys: ['title', 'businessUnit', 'costCentre', 'requestedBy', 'needByDate', 'justification', 'lines'], allowedKeys: ['title', 'description', 'businessUnit', 'costCentre', 'currency', 'requestedBy', 'needByDate', 'justification', 'lines'] }),
+      async (req, res, next) => {
+        try {
+          const ctx = req.isolationContext;
+          if (!ctx) throw new ApiError(401, 'REQUISITION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+          const input = validateCreateRequisitionInput(req.body);
+          const requisition = await requisitionService.create(ctx, input);
+          res.status(201).json({ requisition });
+        } catch (err) { next(err); }
+      }
+    );
+
+    router.get('/requisitions/:requisitionId', async (req, res, next) => {
+      try {
+        const ctx = req.isolationContext;
+        if (!ctx) throw new ApiError(401, 'REQUISITION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+        const requisition = await requisitionService.get(ctx, req.params.requisitionId ?? '');
+        res.status(200).json({ requisition });
+      } catch (err) { next(err); }
+    });
+
+    router.post('/requisitions/:requisitionId/submit', async (req, res, next) => {
+      try {
+        const ctx = req.isolationContext;
+        if (!ctx) throw new ApiError(401, 'REQUISITION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+        const requisition = await requisitionService.submit(ctx, req.params.requisitionId ?? '');
+        res.status(200).json({ requisition });
+      } catch (err) { next(err); }
+    });
+
+    router.post(
+      '/requisitions/:requisitionId/approvals',
+      validateRequest({ source: 'body', requiredKeys: ['decision'], allowedKeys: ['decision', 'comment'] }),
+      async (req, res, next) => {
+        try {
+          const ctx = req.isolationContext;
+          if (!ctx) throw new ApiError(401, 'REQUISITION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+          const decision = req.body.decision;
+          if (decision !== 'approve' && decision !== 'reject') {
+            throw new ApiError(400, 'REQUISITION_APPROVAL_DECISION_INVALID', 'decision must be approve or reject.');
+          }
+          if (req.body.comment !== undefined && typeof req.body.comment !== 'string') {
+            throw new ApiError(400, 'REQUISITION_APPROVAL_COMMENT_INVALID', 'comment must be a string.');
+          }
+          const requisition = await requisitionService.decideApproval(
+            ctx, req.params.requisitionId ?? '', decision, String(req.body.comment ?? '')
+          );
+          res.status(200).json({ requisition });
+        } catch (err) { next(err); }
+      }
+    );
+
+    router.post('/requisitions/:requisitionId/convert-to-rfx', async (req, res, next) => {
+      const ctx = req.isolationContext;
+      const requisitionId = req.params.requisitionId ?? '';
+      if (!ctx) {
+        next(new ApiError(401, 'REQUISITION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.'));
+        return;
+      }
+      if (!f2Service) {
+        next(new ApiError(503, 'RFX_SERVICE_UNAVAILABLE', 'The RFx procurement service is not initialized.'));
+        return;
+      }
+      try {
+        const reservation = await requisitionService.reserveRfxConversion(ctx, requisitionId);
+        const requisition = reservation.requisition;
+        const conversionInput = buildRequisitionRfxConversionInput(requisition, reservation.rfxCode);
+        const rfxId = `RFX-${reservation.rfxCode}`;
+        const provenance = `[MySource requisition:${requisition.id}]`;
+        let rfx;
+        try {
+          rfx = await f2Service.getRfxEventOrThrow(ctx, rfxId);
+          if (rfx.code !== reservation.rfxCode || !rfx.commercialTerms.scopeSummary.includes(provenance)) {
+            throw new ApiError(409, 'REQUISITION_RFX_IDENTITY_COLLISION', 'The deterministic RFx identifier is already used by an event without matching requisition provenance.');
+          }
+        } catch (lookupError) {
+          if (!(lookupError instanceof ApiError) || lookupError.code !== 'RFX_NOT_FOUND') throw lookupError;
+          try {
+            const created = await f2Service.createRfxEvent(ctx, conversionInput);
+            rfx = created.rfx;
+          } catch (createError) {
+            if (!(createError instanceof ApiError) || createError.code !== 'RFX_ALREADY_EXISTS') throw createError;
+            rfx = await f2Service.getRfxEventOrThrow(ctx, rfxId);
+            if (rfx.code !== reservation.rfxCode || !rfx.commercialTerms.scopeSummary.includes(provenance)) {
+              throw new ApiError(409, 'REQUISITION_RFX_IDENTITY_COLLISION', 'The concurrently created RFx does not match this requisition conversion.');
+            }
+          }
+        }
+        if (rfx.lineItems.length !== requisition.lines.length) {
+          throw new ApiError(409, 'REQUISITION_RFX_LINEAGE_MISMATCH', 'The existing RFx does not contain the expected requisition line count.');
+        }
+        const updated = await requisitionService.completeRfxConversion(ctx, requisitionId, rfx.id);
+        res.status(reservation.alreadyCompleted ? 200 : 201).json({
+          requisition: updated,
+          rfx,
+          sourceRequisitionId: requisition.id,
+          supplierInvitationsCreated: 0,
+          supplierInvitationsSent: false,
+          idempotentReplay: reservation.alreadyCompleted,
+        });
+      } catch (err) {
+        await requisitionService.failRfxConversion(ctx, requisitionId).catch(() => undefined);
+        next(err);
+      }
+    });
+  }
 
   // Release 2 — Six Logical Storage Boundaries Telemetry & Isolation Summary
   router.get('/storage/boundaries', (req, res, next) => {
@@ -1494,6 +1628,121 @@ export function createApiRouter(
       } catch (err) {
         next(err);
       }
+    }
+  );
+
+  router.get(
+    '/integrations/myresoplan/purchase-receipts',
+    validateRequest({ source: 'query', allowedKeys: ['supplierId', 'limit', 'offset'] }),
+    async (req, res, next) => {
+      try {
+        const ctx = req.isolationContext;
+        if (!ctx) throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+        if (ctx.environmentScope !== 'operational') throw new ApiError(403, 'MYRESOPLAN_LIVE_READ_BLOCKED', 'Live MyResoPlan reads are disabled outside the operational environment.');
+        const client = MyResoPlanAdapterClient.fromEnvironment();
+        const page = await client.listPurchaseReceipts({
+          orgId: ctx.orgId, environmentScope: ctx.environmentScope, actorIdentity: ctx.actorIdentity,
+        }, {
+          supplierId: typeof req.query.supplierId === 'string' ? req.query.supplierId : undefined,
+          limit: req.query.limit === undefined ? 20 : Number(req.query.limit),
+          offset: req.query.offset === undefined ? 0 : Number(req.query.offset),
+        });
+        res.status(200).json({ provider: 'myresoplan', source: 'live_adapter', ...page });
+      } catch (err) { next(err); }
+    }
+  );
+
+  router.get('/integrations/myresoplan/purchase-receipts/:receiptId', async (req, res, next) => {
+    try {
+      const ctx = req.isolationContext;
+      if (!ctx) throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+      if (ctx.environmentScope !== 'operational') throw new ApiError(403, 'MYRESOPLAN_LIVE_READ_BLOCKED', 'Live MyResoPlan reads are disabled outside the operational environment.');
+      const client = MyResoPlanAdapterClient.fromEnvironment();
+      const receipt = await client.getPurchaseReceipt({
+        orgId: ctx.orgId, environmentScope: ctx.environmentScope, actorIdentity: ctx.actorIdentity,
+      }, req.params.receiptId ?? '');
+      res.status(200).json({ provider: 'myresoplan', source: 'live_adapter', receipt });
+    } catch (err) { next(err); }
+  });
+
+  router.get(
+    '/integrations/myresoplan/purchase-invoices',
+    validateRequest({ source: 'query', allowedKeys: ['supplierId', 'limit', 'offset'] }),
+    async (req, res, next) => {
+      try {
+        const ctx = req.isolationContext;
+        if (!ctx) throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+        if (ctx.environmentScope !== 'operational') throw new ApiError(403, 'MYRESOPLAN_LIVE_READ_BLOCKED', 'Live MyResoPlan reads are disabled outside the operational environment.');
+        const client = MyResoPlanAdapterClient.fromEnvironment();
+        const page = await client.listPurchaseInvoices({
+          orgId: ctx.orgId, environmentScope: ctx.environmentScope, actorIdentity: ctx.actorIdentity,
+        }, {
+          supplierId: typeof req.query.supplierId === 'string' ? req.query.supplierId : undefined,
+          limit: req.query.limit === undefined ? 20 : Number(req.query.limit),
+          offset: req.query.offset === undefined ? 0 : Number(req.query.offset),
+        });
+        res.status(200).json({ provider: 'myresoplan', source: 'live_adapter', ...page });
+      } catch (err) { next(err); }
+    }
+  );
+
+  router.get('/integrations/myresoplan/purchase-invoices/:invoiceId', async (req, res, next) => {
+    try {
+      const ctx = req.isolationContext;
+      if (!ctx) throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+      if (ctx.environmentScope !== 'operational') throw new ApiError(403, 'MYRESOPLAN_LIVE_READ_BLOCKED', 'Live MyResoPlan reads are disabled outside the operational environment.');
+      const client = MyResoPlanAdapterClient.fromEnvironment();
+      const invoice = await client.getPurchaseInvoice({
+        orgId: ctx.orgId, environmentScope: ctx.environmentScope, actorIdentity: ctx.actorIdentity,
+      }, req.params.invoiceId ?? '');
+      res.status(200).json({ provider: 'myresoplan', source: 'live_adapter', invoice });
+    } catch (err) { next(err); }
+  });
+
+  router.post(
+    '/integrations/myresoplan/three-way-match',
+    validateRequest({ source: 'body', requiredKeys: ['purchaseOrderId', 'invoiceId'], allowedKeys: ['purchaseOrderId', 'invoiceId'] }),
+    async (req, res, next) => {
+      try {
+        const ctx = req.isolationContext;
+        if (!ctx) throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+        if (ctx.environmentScope !== 'operational') throw new ApiError(403, 'MYRESOPLAN_LIVE_READ_BLOCKED', 'Live MyResoPlan reads are disabled outside the operational environment.');
+        const body = req.body as { purchaseOrderId?: unknown; invoiceId?: unknown };
+        if (typeof body.purchaseOrderId !== 'string' || !body.purchaseOrderId.trim() ||
+            typeof body.invoiceId !== 'string' || !body.invoiceId.trim()) {
+          throw new ApiError(400, 'THREE_WAY_MATCH_INPUT_INVALID', 'Purchase Order ID and supplier invoice ID are required.');
+        }
+        const client = MyResoPlanAdapterClient.fromEnvironment();
+        const context = { orgId: ctx.orgId, environmentScope: ctx.environmentScope, actorIdentity: ctx.actorIdentity };
+        const [purchaseOrder, invoice] = await Promise.all([
+          client.getPurchaseOrder(context, body.purchaseOrderId.trim()),
+          client.getPurchaseInvoice(context, body.invoiceId.trim()),
+        ]);
+        const receiptIds = [...new Set(invoice.lines
+          .map(line => line.purchaseReceiptId)
+          .filter((id): id is string => typeof id === 'string' && id.trim().length > 0))];
+        const receipts = await Promise.all(receiptIds.map(id => client.getPurchaseReceipt(context, id)));
+        const result = runThreeWayMatch({
+          purchaseOrder: {
+            id: purchaseOrder.id, supplierId: purchaseOrder.supplierId,
+            currency: purchaseOrder.currency, docStatus: purchaseOrder.docStatus,
+            lines: purchaseOrder.lines.map(line => ({
+              lineId: line.lineId, itemCode: line.itemCode, qty: line.qty,
+              rate: line.rate, amount: line.amount,
+            })),
+          },
+          receipts: receipts.map(receipt => ({
+            id: receipt.id, supplierId: receipt.supplierId, purchaseOrderId: receipt.purchaseOrderId,
+            currency: receipt.currency, docStatus: receipt.docStatus,
+            lines: receipt.lines,
+          })),
+          invoice: {
+            id: invoice.id, supplierId: invoice.supplierId, currency: invoice.currency,
+            docStatus: invoice.docStatus, lines: invoice.lines,
+          },
+        });
+        res.status(200).json({ provider: 'mysource', source: 'deterministic_three_way_match', result });
+      } catch (err) { next(err); }
     }
   );
 

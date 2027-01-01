@@ -123,7 +123,9 @@ export function createApiApp(options: CreateAppOptions = {}): {
       sandboxService,
       storageRegistry,
       f2Service,
-      f2Repositories
+      f2Repositories,
+      boundPool,
+      env.postgres.appRole
     )
   );
   app.use(globalErrorHandler);

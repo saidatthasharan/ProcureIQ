@@ -1,5 +1,6 @@
 export type WorkspaceId =
   | 'overview'
+  | 'requisitions'
   | 'rfx-workspace'
   | 'vendor-responses'
   | 'document-intelligence'
