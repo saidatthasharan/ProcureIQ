@@ -44,3 +44,5 @@ Google Workspace, Slack and Teams.
 
 Each connector's required `MYSOURCE_*` environment variable names are listed in `.env.netlify.example`.
 Provider-specific OAuth flows, tenant mappings, token encryption/storage, webhook verification and contract tests must be completed before a provider can be called production-connected.
+
+OAuth-based providers also require a provider-approved token endpoint URL (for example, the provider's tenant-specific OAuth endpoint). The registry treats missing token URL configuration as incomplete. Do not copy a generic endpoint from an example into production; use the exact endpoint documented for the customer's provider tenant and region.
