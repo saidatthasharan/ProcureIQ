@@ -27,3 +27,20 @@ Provider adapters must be configured only by the secure environment. The exact v
 - Netlify deploy preview: sandbox only, isolated database/bucket, no production provider access.
 - Netlify production: verified JWT + database membership + persistent Postgres; fail closed if missing.
 - Live third-party connector accounts: separate vendor sandboxes and least-privilege scopes.
+
+## MySource connector control plane
+
+The connector registry is implemented in `src/server/integrations/connectorRegistry.ts`.
+It currently registers MyResoPlan, MyCuRe, SAP S/4HANA, Oracle Fusion, Dynamics 365 Finance,
+NetSuite, Coupa, QuickBooks Online, Xero, Salesforce, HubSpot, Microsoft 365,
+Google Workspace, Slack and Teams.
+
+- `GET /api/integrations/connectors` returns tenant-context-scoped connector readiness metadata.
+- `POST /api/integrations/connectors/:connectorId/sandbox-test` runs a local contract simulation only in `sandbox` or `ai_lab` scope.
+- Sandbox test responses explicitly report `outboundRequestMade: false` and `liveWritesEnabled: false`.
+- The registry checks whether required environment variable names are present, but never returns credential values.
+- `credentials_present_pending_validation` means only that values exist. It does NOT mean OAuth has succeeded or that the provider API is reachable.
+- Live writes are disabled in the connector registry. No provider API call, PO submission, payment, email or external notification is performed by these endpoints.
+
+Each connector's required `MYSOURCE_*` environment variable names are listed in `.env.netlify.example`.
+Provider-specific OAuth flows, tenant mappings, token encryption/storage, webhook verification and contract tests must be completed before a provider can be called production-connected.
