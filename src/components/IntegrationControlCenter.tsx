@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity, ArrowDownLeft, ArrowUpRight, BadgeCheck, BookOpen, Boxes, Check,
   ChevronDown, CircleHelp, Cloud, Code2, Database, ExternalLink, FileCode2,
@@ -45,6 +45,25 @@ const initialLog = [
   {id:'evt-1005',time:'08:41:09',provider:'Gemini AI services',event:'Document extraction preview',detail:'3 sample quotation documents processed',mode:'SIMULATED'},
 ];
 
+type MyCuReSupplier = {
+  id: string;
+  name: string;
+  industry: string | null;
+  website: string | null;
+  email: string | null;
+  phone: string | null;
+  city: string | null;
+  country: string | null;
+  status: string;
+  updatedAt: string;
+};
+type MyCuReSupplierDetail = MyCuReSupplier & {
+  contacts: Array<{
+    id: string; firstName: string; lastName: string; email: string | null;
+    phone: string | null; jobTitle: string | null; department: string | null; isPrimary: boolean;
+  }>;
+};
+
 const statusText: Record<Connector['status'],string> = {
   'planned':'Planned',
   'adapter-ready':'Adapter boundary ready',
@@ -75,6 +94,57 @@ export const IntegrationControlCenter: React.FC<{
   const [showDetails,setShowDetails] = useState(false);
   const [lastTest,setLastTest] = useState<string|null>(null);
   const [running,setRunning] = useState(false);
+  const [myCuReSuppliers,setMyCuReSuppliers] = useState<MyCuReSupplier[]>([]);
+  const [myCuReSupplierDetail,setMyCuReSupplierDetail] = useState<MyCuReSupplierDetail|null>(null);
+  const [myCuReLoading,setMyCuReLoading] = useState(false);
+  const [myCuReError,setMyCuReError] = useState<string|null>(null);
+  const [myCuReSelectedId,setMyCuReSelectedId] = useState<string|null>(null);
+
+  useEffect(()=>{
+    if(mode!=='operational'||selected!=='mycure') return;
+    const controller = new AbortController();
+    setMyCuReLoading(true);
+    setMyCuReError(null);
+    setMyCuReSupplierDetail(null);
+    fetch('/api/integrations/mycure/suppliers?limit=50&offset=0',{
+      method:'GET',
+      headers:{accept:'application/json','x-procureiq-env':'operational'},
+      credentials:'same-origin',
+      signal:controller.signal,
+    }).then(async response=>{
+      const payload = await response.json().catch(()=>({}));
+      if(!response.ok) throw new Error(payload?.error?.message || payload?.message || 'Supplier directory is unavailable. Check MyCuRe credentials and workspace mapping.');
+      return payload as {suppliers?:MyCuReSupplier[]};
+    }).then(payload=>{
+      setMyCuReSuppliers(Array.isArray(payload.suppliers)?payload.suppliers:[]);
+      setMyCuReSelectedId(null);
+    }).catch(error=>{
+      if(!controller.signal.aborted) setMyCuReError(error instanceof Error?error.message:'Could not load MyCuRe suppliers.');
+    }).finally(()=>{
+      if(!controller.signal.aborted) setMyCuReLoading(false);
+    });
+    return ()=>controller.abort();
+  },[mode,selected]);
+
+  const loadMyCuReSupplierDetail = async (supplierId:string)=>{
+    setMyCuReSelectedId(supplierId);
+    setMyCuReSupplierDetail(null);
+    setMyCuReError(null);
+    setMyCuReLoading(true);
+    try{
+      const response=await fetch(`/api/integrations/mycure/suppliers/${encodeURIComponent(supplierId)}`,{
+        method:'GET',headers:{accept:'application/json','x-procureiq-env':'operational'},credentials:'same-origin'
+      });
+      const payload=await response.json().catch(()=>({}));
+      if(!response.ok) throw new Error(payload?.error?.message || payload?.message || 'Could not load supplier contacts.');
+      if(!payload?.supplier) throw new Error('MyCuRe returned an invalid supplier detail response.');
+      setMyCuReSupplierDetail(payload.supplier as MyCuReSupplierDetail);
+    }catch(error){
+      setMyCuReError(error instanceof Error?error.message:'Could not load supplier contacts.');
+    }finally{
+      setMyCuReLoading(false);
+    }
+  };
 
   const visible = useMemo(()=>CONNECTORS.filter(c=>
     (category==='All'||c.category===category) &&
@@ -179,6 +249,40 @@ export const IntegrationControlCenter: React.FC<{
               <button disabled={running} onClick={()=>simulate('sync')} className="rounded-md border border-slate-200 bg-white px-2 py-2 text-[10px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"><RefreshCw className="mx-auto mb-1 h-4 w-4"/>Sync demo</button>
               <button disabled={running} onClick={()=>simulate('handoff')} className="rounded-md bg-[#6161F5] px-2 py-2 text-[10px] font-semibold text-white hover:bg-[#4F4FE0] disabled:opacity-50"><ArrowUpRight className="mx-auto mb-1 h-4 w-4"/>Draft handoff</button>
             </div>
+            {mode==='operational'&&current.id==='mycure'&&(
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div><div className="text-xs font-semibold text-slate-800">MyCuRe supplier directory</div><p className="text-[10px] text-slate-500">Read-only live lookup · tenant-scoped service API</p></div>
+                  <button disabled={myCuReLoading} onClick={()=>{setMyCuReSupplierDetail(null);setMyCuReSelectedId(null);setMode('sandbox');setMode('operational');}} className="rounded-md border border-slate-200 bg-white px-2 py-1.5 text-[10px] font-semibold text-slate-600 disabled:opacity-50"><RefreshCw className={`mr-1 inline h-3 w-3 ${myCuReLoading?'animate-spin':''}`}/>Refresh</button>
+                </div>
+                {myCuReLoading&&<p className="text-[11px] text-slate-500">Loading supplier records…</p>}
+                {myCuReError&&<div className="rounded-md border border-amber-200 bg-amber-50 p-2 text-[11px] text-amber-900">{myCuReError}</div>}
+                {!myCuReLoading&&!myCuReError&&myCuReSuppliers.length===0&&<p className="text-[11px] text-slate-500">No suppliers returned. Confirm supplier classifications in MyCuRe and verify service configuration.</p>}
+                {myCuReSuppliers.length>0&&(
+                  <div className="max-h-52 space-y-1 overflow-y-auto">
+                    {myCuReSuppliers.map(supplier=>(
+                      <button key={supplier.id} onClick={()=>loadMyCuReSupplierDetail(supplier.id)} className={`w-full rounded-md border p-2 text-left ${myCuReSelectedId===supplier.id?'border-indigo-300 bg-indigo-50':'border-slate-200 bg-white hover:bg-slate-50'}`}>
+                        <div className="flex items-center justify-between gap-2"><span className="truncate text-[11px] font-semibold text-slate-800">{supplier.name}</span><span className="text-[9px] text-slate-400">{supplier.status}</span></div>
+                        <div className="mt-0.5 text-[10px] text-slate-500">{[supplier.city,supplier.country].filter(Boolean).join(', ')||supplier.industry||'Supplier record'}</div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {myCuReSupplierDetail&&(
+                  <div className="rounded-md border border-slate-200 bg-white p-3">
+                    <div className="text-xs font-semibold text-slate-800">{myCuReSupplierDetail.name}</div>
+                    <div className="mt-1 text-[10px] text-slate-500">{myCuReSupplierDetail.email||'No email'} · {myCuReSupplierDetail.phone||'No phone'}</div>
+                    <div className="mt-3 text-[10px] font-semibold uppercase tracking-wide text-slate-500">Contacts ({myCuReSupplierDetail.contacts.length})</div>
+                    {myCuReSupplierDetail.contacts.length===0?<p className="mt-1 text-[10px] text-slate-500">No active contacts found.</p>:myCuReSupplierDetail.contacts.map(contact=>(
+                      <div key={contact.id} className="mt-2 border-t border-slate-100 pt-2">
+                        <div className="text-[11px] font-medium text-slate-800">{contact.firstName} {contact.lastName}{contact.isPrimary?' · Primary':''}</div>
+                        <div className="text-[10px] text-slate-500">{contact.jobTitle||contact.department||'Supplier contact'} · {contact.email||'No email'}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
             <button onClick={()=>setShowDetails(v=>!v)} className="flex w-full items-center justify-between border-t border-slate-100 pt-3 text-[11px] font-semibold text-slate-600">{showDetails?'Hide':'Show'} implementation contract <ChevronDown className={`h-4 w-4 transition-transform ${showDetails?'rotate-180':''}`}/></button>
             {showDetails&&<div className="space-y-2 text-[11px] leading-5 text-slate-600"><p>Connector adapter is isolated from domain logic. Provider IDs map to tenant-scoped canonical MySource records.</p><p>Writes are staged through an idempotent outbox with status, correlation ID and approval reference. Live transport stays disabled until this connector is configured and verified.</p><p>Required tests: authentication, least-privilege scopes, schema validation, rate-limit handling, retry safety, tenant isolation and webhook signature / replay protection.</p></div>}
           </div>
