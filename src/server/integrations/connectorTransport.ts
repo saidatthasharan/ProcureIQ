@@ -120,7 +120,7 @@ export class ConnectorHttpTransport {
     }
     if (!accessToken.trim()) throw new ApiError(401, 'CONNECTOR_TOKEN_MISSING', 'A server-side access token is required.');
     const target = new URL(path, this.#baseUrl);
-    const basePath = this.#baseUrl.pathname.replace(/\\/+$/, '');
+    const basePath = this.#baseUrl.pathname.endsWith('/') ? this.#baseUrl.pathname.slice(0, -1) : this.#baseUrl.pathname;
     if (
       target.origin !== this.#baseUrl.origin ||
       !(target.pathname === basePath || target.pathname.startsWith(basePath + '/'))
