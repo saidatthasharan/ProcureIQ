@@ -115,6 +115,42 @@ export function validateCreateRequisitionInput(input: unknown): CreateRequisitio
   };
 }
 
+export function buildRequisitionRfxConversionInput(
+  requisition: RequisitionRecord,
+  rfxCode: string
+): {
+  code: string;
+  title: string;
+  commercialTerms: { rfqTitle: string; scopeSummary: string };
+  lineItems: Array<{
+    id: string; code: string; description: string; category: string; technicalSpec: string;
+    quantity: number; standardUom: string; baselineUnitPriceInr: number;
+  }>;
+} {
+  if (requisition.currency !== 'INR') {
+    throw new ApiError(422, 'REQUISITION_RFX_CURRENCY_UNSUPPORTED', 'RFx conversion currently requires INR because the existing RFx engine stores INR baselines. No currency conversion has been applied.');
+  }
+  const provenance = `[MySource requisition:${requisition.id}]`;
+  return {
+    code: rfxCode,
+    title: requisition.title,
+    commercialTerms: {
+      rfqTitle: requisition.title,
+      scopeSummary: `${provenance} Source requisition ${requisition.code}. Justification: ${requisition.justification}`,
+    },
+    lineItems: requisition.lines.map((line, index) => ({
+      id: `MS-${requisition.id.replace(/[^A-Za-z0-9]/g, '').slice(-18)}-${String(index + 1).padStart(3, '0')}`,
+      code: line.itemCode || `${requisition.code}-L${String(index + 1).padStart(3, '0')}`,
+      description: line.description,
+      category: line.category || 'General Procurement',
+      technicalSpec: line.description,
+      quantity: line.quantity,
+      standardUom: line.uom,
+      baselineUnitPriceInr: line.estimatedUnitPrice ?? 0,
+    })),
+  };
+}
+
 export interface RequisitionApprovalStageState { stageOrder: number; requiredRole: string; status: string; }
 
 export function nextRequisitionApprovalStage(stages: RequisitionApprovalStageState[]): RequisitionApprovalStageState | undefined {
