@@ -58,3 +58,12 @@ For the read-only item catalogue connector, configure:
 MySource uses `items:read` and `suppliers:read` for catalogue reads. The adapter branch adds `purchase-orders:write` for idempotent draft creation only; MySource gates this behind `MYSOURCE_MYRESOPLAN_DRAFT_PO_ENABLED=false` by default. The supplier and draft-PO endpoints are not yet merged or provisioned on a tenant. Receipt, supplier-invoice and invoice-reconciliation APIs remain unavailable and must not be assumed. Verify the adapter against a dedicated sandbox before enabling production access.
 
 MySource exposes read-only supplier catalogue access through `GET /api/integrations/myresoplan/suppliers`. Draft PO handoff is exposed separately at `POST /api/integrations/myresoplan/purchase-orders/drafts`, requires an `Idempotency-Key`, and is blocked unless `MYSOURCE_MYRESOPLAN_DRAFT_PO_ENABLED=true`. The example configuration sets this flag to `false`. Do not enable it until the adapter branch is merged, deployed to an isolated test tenant, and a complete sandbox contract test is recorded.
+
+### MyCuRe supplier directory
+
+Configure these MySource server-side values:
+- `MYSOURCE_MYCURE_BASE_URL`: HTTPS base URL of the MyCuRe API deployment.
+- `MYSOURCE_MYCURE_CLIENT_ID` and `MYSOURCE_MYCURE_CLIENT_SECRET`: dedicated service identity and HS256 signing key registered in MyCuRe. Use a different key for staging and production.
+- `MYSOURCE_MYCURE_TENANT_MAP_JSON`: JSON object mapping each MySource organisation ID to one unique numeric MyCuRe tenant ID. Example shape: `{"org-demo-001":42}`.
+
+On the MyCuRe deployment, configure the matching `MYSOURCE_CLIENT_ID`, `MYSOURCE_CLIENT_SECRET` and `MYSOURCE_TENANT_MAP_JSON`. The MyCuRe map must resolve the same source organisation to the same CRM tenant ID. Supplier accounts must be explicitly classified by a MyCuRe workspace admin. No live CRM data is accessible until both sides have matching secrets and tenant maps and the service branch is deployed.
