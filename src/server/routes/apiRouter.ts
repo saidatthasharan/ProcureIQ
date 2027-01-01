@@ -358,6 +358,28 @@ export function createApiRouter(
         res.status(200).json({ requisition });
       } catch (err) { next(err); }
     });
+
+    router.post(
+      '/requisitions/:requisitionId/approvals',
+      validateRequest({ source: 'body', requiredKeys: ['decision'], allowedKeys: ['decision', 'comment'] }),
+      async (req, res, next) => {
+        try {
+          const ctx = req.isolationContext;
+          if (!ctx) throw new ApiError(401, 'REQUISITION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+          const decision = req.body.decision;
+          if (decision !== 'approve' && decision !== 'reject') {
+            throw new ApiError(400, 'REQUISITION_APPROVAL_DECISION_INVALID', 'decision must be approve or reject.');
+          }
+          if (req.body.comment !== undefined && typeof req.body.comment !== 'string') {
+            throw new ApiError(400, 'REQUISITION_APPROVAL_COMMENT_INVALID', 'comment must be a string.');
+          }
+          const requisition = await requisitionService.decideApproval(
+            ctx, req.params.requisitionId ?? '', decision, String(req.body.comment ?? '')
+          );
+          res.status(200).json({ requisition });
+        } catch (err) { next(err); }
+      }
+    );
   }
 
   // Release 2 — Six Logical Storage Boundaries Telemetry & Isolation Summary
