@@ -57,24 +57,47 @@ ALTER TABLE public.requisition_lines ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.requisition_lines FORCE ROW LEVEL SECURITY;
 
 CREATE POLICY p_requisitions_select ON public.requisitions
-  FOR SELECT USING (org_id IN (SELECT public.current_user_org_ids()));
+  FOR SELECT USING (
+    org_id IN (SELECT public.current_user_org_ids())
+    AND environment_scope::text = NULLIF(current_setting('procureiq.environment_scope', true), '')
+  );
 CREATE POLICY p_requisitions_insert ON public.requisitions
   FOR INSERT WITH CHECK (
     public.user_has_org_role(org_id, ARRAY['category_buyer','procurement_head']::public.procurement_role[])
+    AND environment_scope::text = NULLIF(current_setting('procureiq.environment_scope', true), '')
   );
 CREATE POLICY p_requisitions_update ON public.requisitions
   FOR UPDATE USING (
     public.user_has_org_role(org_id, ARRAY['category_buyer','procurement_head']::public.procurement_role[])
+    AND environment_scope::text = NULLIF(current_setting('procureiq.environment_scope', true), '')
   ) WITH CHECK (
     public.user_has_org_role(org_id, ARRAY['category_buyer','procurement_head']::public.procurement_role[])
+    AND environment_scope::text = NULLIF(current_setting('procureiq.environment_scope', true), '')
   );
 CREATE POLICY p_requisition_lines_select ON public.requisition_lines
-  FOR SELECT USING (org_id IN (SELECT public.current_user_org_ids()));
+  FOR SELECT USING (
+    org_id IN (SELECT public.current_user_org_ids())
+    AND EXISTS (
+      SELECT 1 FROM public.requisitions r
+      WHERE r.id = requisition_id AND r.org_id = requisition_lines.org_id
+        AND r.environment_scope::text = NULLIF(current_setting('procureiq.environment_scope', true), '')
+    )
+  );
 CREATE POLICY p_requisition_lines_mutate ON public.requisition_lines
   FOR ALL USING (
     public.user_has_org_role(org_id, ARRAY['category_buyer','procurement_head']::public.procurement_role[])
+    AND EXISTS (
+      SELECT 1 FROM public.requisitions r
+      WHERE r.id = requisition_id AND r.org_id = requisition_lines.org_id
+        AND r.environment_scope::text = NULLIF(current_setting('procureiq.environment_scope', true), '')
+    )
   ) WITH CHECK (
     public.user_has_org_role(org_id, ARRAY['category_buyer','procurement_head']::public.procurement_role[])
+    AND EXISTS (
+      SELECT 1 FROM public.requisitions r
+      WHERE r.id = requisition_id AND r.org_id = requisition_lines.org_id
+        AND r.environment_scope::text = NULLIF(current_setting('procureiq.environment_scope', true), '')
+    )
   );
 
 GRANT SELECT, INSERT, UPDATE ON public.requisitions TO procureiq_app;
