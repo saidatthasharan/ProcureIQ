@@ -1462,7 +1462,7 @@ export function createApiRouter(
           lines?: unknown;
         };
         if (typeof body.supplierId !== 'string' || !body.supplierId.trim() ||
-            typeof body.scheduleDate !== 'string' || !/^\\d{4}-\\d{2}-\\d{2}$/.test(body.scheduleDate) ||
+            typeof body.scheduleDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(body.scheduleDate) ||
             !Array.isArray(body.lines) || body.lines.length < 1 || body.lines.length > 200) {
           throw new ApiError(400, 'PURCHASE_ORDER_INVALID', 'Supplier, schedule date and 1–200 valid purchase-order lines are required.');
         }
