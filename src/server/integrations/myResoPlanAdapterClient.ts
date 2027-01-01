@@ -131,6 +131,32 @@ export class MyResoPlanAdapterClient {
     return this.parsePage<MyResoPlanSupplierPage>(response, 'supplier');
   }
 
+  async getPurchaseOrder(context: ConnectorRequestContext, purchaseOrderId: string): Promise<MyResoPlanDraftPurchaseOrder> {
+    if (context.environmentScope !== 'operational') {
+      throw new ApiError(403, 'MYRESOPLAN_LIVE_READ_BLOCKED', 'Live MyResoPlan reads are disabled outside the operational environment.');
+    }
+    const tenantId = this.#tenantMap[context.orgId];
+    if (!tenantId) throw new ApiError(403, 'MYRESOPLAN_TENANT_NOT_MAPPED', 'No operator-approved MyResoPlan tenant is mapped to this MySource organisation.');
+    if (!/^[^\\u0000-\\u001f<>/]{1,140}$/.test(purchaseOrderId)) {
+      throw new ApiError(400, 'MYRESOPLAN_PURCHASE_ORDER_ID_INVALID', 'MyResoPlan purchase-order ID is invalid.');
+    }
+    const url = new URL(`/erp/v1/purchase-orders/${encodeURIComponent(purchaseOrderId)}`, this.#baseUrl);
+    const response = await this.request(url, this.serviceToken(tenantId, context.actorIdentity, 'purchase-orders:read'));
+    let payload: unknown;
+    try { payload = await response.json(); }
+    catch { throw new ApiError(502, 'MYRESOPLAN_RESPONSE_INVALID', 'MyResoPlan adapter returned invalid purchase-order JSON.'); }
+    if (!response.ok) {
+      const status = response.status === 404 ? 404 : response.status >= 500 ? 503 : 502;
+      throw new ApiError(status, 'MYRESOPLAN_ADAPTER_REQUEST_FAILED', 'MyResoPlan adapter rejected or could not complete the purchase-order lookup.');
+    }
+    const order = payload as MyResoPlanDraftPurchaseOrder;
+    if (!order || order.id !== purchaseOrderId || !Array.isArray(order.lines) ||
+        !['draft', 'submitted', 'cancelled'].includes(order.docStatus)) {
+      throw new ApiError(502, 'MYRESOPLAN_RESPONSE_INVALID', 'MyResoPlan adapter response did not match the purchase-order contract.');
+    }
+    return order;
+  }
+
   async createDraftPurchaseOrder(
     context: ConnectorRequestContext,
     body: { supplierId: string; scheduleDate: string; lines: Array<{ itemCode: string; qty: number; rate?: number; warehouse?: string }> },
