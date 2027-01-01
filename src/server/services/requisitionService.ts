@@ -83,6 +83,7 @@ export function validateCreateRequisitionInput(input: unknown): CreateRequisitio
     }
     const lineCurrency = typeof line.currency === 'string' ? line.currency.toUpperCase() : currency;
     if (!/^[A-Z]{3}$/.test(lineCurrency)) throw new ApiError(400, 'REQUISITION_INVALID', `Line ${index + 1} currency is invalid.`);
+    if (lineCurrency !== currency) throw new ApiError(400, 'REQUISITION_CURRENCY_MISMATCH', 'All requisition lines must use the header currency until an approved FX normalisation policy is configured.');
     if (line.needByDate !== undefined && (typeof line.needByDate !== 'string' || !validDate(line.needByDate))) {
       throw new ApiError(400, 'REQUISITION_INVALID', `Line ${index + 1} needByDate is invalid.`);
     }
@@ -211,7 +212,7 @@ export class RequisitionService {
       currency: string; requested_by: string; need_by_date: string; justification: string; status: string; estimated_total: string | number;
       submitted_at: string | null; created_at: string; updated_at: string;
     }>(
-      'SELECT * FROM public.requisitions WHERE id=$1 AND org_id=$2 AND environment_scope=$3 LIMIT 1',
+      'SELECT *, need_by_date::text AS need_by_date FROM public.requisitions WHERE id=$1 AND org_id=$2 AND environment_scope=$3 LIMIT 1',
       [id, orgId, environmentScope]
     );
     const row = result.rows[0];
@@ -220,7 +221,7 @@ export class RequisitionService {
       id: string; item_code: string; description: string; category: string; quantity: string | number;
       uom: string; estimated_unit_price: string | number; currency: string; need_by_date: string | null; line_number: number;
     }>(
-      'SELECT id,item_code,description,category,quantity,uom,estimated_unit_price,currency,need_by_date,line_number FROM public.requisition_lines WHERE requisition_id=$1 AND org_id=$2 ORDER BY line_number',
+      'SELECT id,item_code,description,category,quantity,uom,estimated_unit_price,currency,need_by_date::text AS need_by_date,line_number FROM public.requisition_lines WHERE requisition_id=$1 AND org_id=$2 ORDER BY line_number',
       [id, orgId]
     );
     return {
