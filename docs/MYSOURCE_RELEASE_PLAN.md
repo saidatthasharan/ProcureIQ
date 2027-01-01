@@ -8,7 +8,8 @@ Deliver the first cohesive end-to-end MyMark procurement platform release withou
 - Establish MySource as a standalone procurement application with its own requisition intake, supplier master and future PO/receipt/invoice-control lifecycle; integrations are optional.
 - Rebrand the product consistently as MySource while retaining `ProcureIQ` as the repository / API compatibility identifier.
 - Add Integration Control Center showing connection inventory, status, required scopes, environments, field mapping and activity history.
-- Add the first persistent requisition intake slice: tenant/environment-scoped schema, validated create/list/detail/submit APIs and an interactive local sandbox workspace.
+- Add persistent requisition intake and sequential approvals: tenant/environment-scoped schema, validated create/list/detail/submit APIs, procurement-head then finance-controller approval and an interactive local sandbox workspace.
+- Convert fully approved requisitions into RFx events through the existing procurement engine, preserving line-level quantities, units, INR estimates and source requisition provenance. Deterministic RFx IDs and durable conversion state make retries safe; supplier invitations are not sent.
 - Add read-only MyResoPlan Purchase Receipt and Purchase Invoice references plus deterministic three-way match calculation; invoice posting and payments remain disabled.
 - Add canonical connector contract and provider adapter registry.
 - Add Netlify function wrapper and SPA/API routing.
