@@ -56,3 +56,5 @@ For the read-only item catalogue connector, configure:
 - `MYSOURCE_MYRESOPLAN_ADAPTER_AUDIENCE`: defaults to `mymark-erp-adapter`.
 
 Only `items:read` is currently called. Supplier, purchase-order, receipt and supplier-invoice APIs are not available in the current adapter contract and must not be assumed. The connector must be verified against a dedicated adapter sandbox before enabling production reads.
+
+MySource exposes read-only supplier catalogue access through `GET /api/integrations/myresoplan/suppliers`. Draft PO handoff is exposed separately at `POST /api/integrations/myresoplan/purchase-orders/drafts`, requires an `Idempotency-Key`, and is blocked unless `MYSOURCE_MYRESOPLAN_DRAFT_PO_ENABLED=true`. The example configuration sets this flag to `false`. Do not enable it until the adapter branch is merged, deployed to an isolated test tenant, and a complete sandbox contract test is recorded.
