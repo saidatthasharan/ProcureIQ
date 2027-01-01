@@ -6,6 +6,7 @@ type RequisitionLine = {
   id?: string; lineNumber?: number; itemCode: string; description: string; category: string;
   quantity: number; uom: string; estimatedUnitPrice: number; currency: string;
 };
+type RequisitionFormLine = { description: string; quantity: string; uom: string; unitPrice: string };
 type Requisition = {
   id: string; code: string; title: string; description: string; businessUnit: string;
   costCentre: string; currency: string; requestedBy: string; needByDate: string;
@@ -43,10 +44,8 @@ export function RequisitionsView({ environmentScope, onNotify }: { environmentSc
   const [requestedBy, setRequestedBy] = useState('');
   const [needByDate, setNeedByDate] = useState('');
   const [justification, setJustification] = useState('');
-  const [lineDescription, setLineDescription] = useState('');
-  const [quantity, setQuantity] = useState('1');
-  const [uom, setUom] = useState('Each');
-  const [unitPrice, setUnitPrice] = useState('0');
+  const [lineItems, setLineItems] = useState<RequisitionFormLine[]>([{ description: '', quantity: '1', uom: 'Each', unitPrice: '0' }]);
+  const updateLine = (index: number, field: keyof RequisitionFormLine, value: string) => setLineItems(current => current.map((line, i) => i === index ? { ...line, [field]: value } : line));
 
   const load = async () => {
     if (isSandbox) { setRows(DEMO_REQUISITIONS); return; }
@@ -68,17 +67,23 @@ export function RequisitionsView({ environmentScope, onNotify }: { environmentSc
 
   const create = async (event: React.FormEvent) => {
     event.preventDefault();
-    const line = { description: lineDescription.trim(), quantity: Number(quantity), uom, estimatedUnitPrice: Number(unitPrice), currency: 'INR' };
-    if (!title.trim() || !businessUnit.trim() || !costCentre.trim() || !requestedBy.trim() || !needByDate || !justification.trim() || !line.description || !Number.isFinite(line.quantity) || line.quantity <= 0 || !Number.isFinite(line.estimatedUnitPrice) || line.estimatedUnitPrice < 0) {
-      onNotify('Complete all required fields and enter a valid line quantity and estimated price.', 'warning'); return;
+    const lines = lineItems.map(line => ({
+      description: line.description.trim(), quantity: Number(line.quantity), uom: line.uom.trim(),
+      estimatedUnitPrice: Number(line.unitPrice), currency: 'INR',
+    }));
+    if (!title.trim() || !businessUnit.trim() || !costCentre.trim() || !requestedBy.trim() || !needByDate || !justification.trim() ||
+        lines.length < 1 || lines.length > 200 ||
+        lines.some(line => !line.description || !line.uom || !Number.isFinite(line.quantity) || line.quantity <= 0 ||
+          !Number.isFinite(line.estimatedUnitPrice) || line.estimatedUnitPrice < 0)) {
+      onNotify('Complete all required fields and enter valid descriptions, quantities, units and estimated prices for every line.', 'warning'); return;
     }
-    const body = { title, businessUnit, costCentre, requestedBy, needByDate, justification, currency: 'INR', lines: [line] };
+    const body = { title, businessUnit, costCentre, requestedBy, needByDate, justification, currency: 'INR', lines };
     if (isSandbox) {
       const demo: Requisition = {
         id: `DEMO-REQ-${Date.now()}`, code: `REQ-DEMO-${String(rows.length + 1).padStart(3, '0')}`,
         title, description: '', businessUnit, costCentre, currency: 'INR', requestedBy, needByDate,
-        justification, status: 'draft', estimatedTotal: line.quantity * line.estimatedUnitPrice,
-        createdAt: new Date().toISOString(), lines: [{ ...line, itemCode: '', category: '', id: `DEMO-LINE-${Date.now()}`, lineNumber: 1 }],
+        justification, status: 'draft', estimatedTotal: lines.reduce((sum, line) => sum + line.quantity * line.estimatedUnitPrice, 0),
+        createdAt: new Date().toISOString(), lines: lines.map((line, index) => ({ ...line, itemCode: '', category: '', id: `DEMO-LINE-${Date.now()}-${index + 1}`, lineNumber: index + 1 })),
       };
       setRows((current) => [demo, ...current]); setSelected(demo);
       onNotify('Demo requisition created locally. No production data or external system was contacted.', 'success');
@@ -98,7 +103,7 @@ export function RequisitionsView({ environmentScope, onNotify }: { environmentSc
       }
     }
     setShowForm(false); setTitle(''); setBusinessUnit(''); setCostCentre(''); setRequestedBy('');
-    setNeedByDate(''); setJustification(''); setLineDescription(''); setQuantity('1'); setUnitPrice('0');
+    setNeedByDate(''); setJustification(''); setLineItems([{ description: '', quantity: '1', uom: 'Each', unitPrice: '0' }]);
   };
 
   const decideApproval = async (row: Requisition, decision: 'approve' | 'reject') => {
@@ -205,7 +210,16 @@ export function RequisitionsView({ environmentScope, onNotify }: { environmentSc
           <label className="text-xs text-slate-600">Requested by *<input required value={requestedBy} onChange={e => setRequestedBy(e.target.value)} className="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm" /></label>
           <label className="text-xs text-slate-600">Need-by date *<input required type="date" value={needByDate} onChange={e => setNeedByDate(e.target.value)} className="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm" /></label>
           <label className="text-xs text-slate-600 sm:col-span-2">Justification *<textarea required value={justification} onChange={e => setJustification(e.target.value)} rows={2} className="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm" /></label>
-          <div className="sm:col-span-2 border-t border-slate-100 pt-3"><div className="text-xs font-semibold text-slate-800">First line item</div><div className="mt-2 grid grid-cols-2 gap-3"><label className="col-span-2 text-xs text-slate-600">Description *<input required value={lineDescription} onChange={e => setLineDescription(e.target.value)} className="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm" /></label><label className="text-xs text-slate-600">Quantity *<input required type="number" min="0.0001" step="any" value={quantity} onChange={e => setQuantity(e.target.value)} className="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm" /></label><label className="text-xs text-slate-600">Unit of measure *<input required value={uom} onChange={e => setUom(e.target.value)} className="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm" /></label><label className="text-xs text-slate-600">Estimated unit price (INR)<input required type="number" min="0" step="any" value={unitPrice} onChange={e => setUnitPrice(e.target.value)} className="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm" /></label></div></div>
+          <div className="sm:col-span-2 border-t border-slate-100 pt-3">
+            <div className="flex items-center justify-between"><div className="text-xs font-semibold text-slate-800">Requisition line items ({lineItems.length})</div><button type="button" disabled={lineItems.length >= 200} onClick={() => setLineItems(current => [...current, { description: '', quantity: '1', uom: 'Each', unitPrice: '0' }])} className="rounded-md border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 disabled:opacity-40">+ Add line</button></div>
+            <div className="mt-3 space-y-3">{lineItems.map((line, index) => <div key={index} className="rounded-lg border border-slate-200 p-3">
+              <div className="mb-2 flex items-center justify-between"><div className="text-[11px] font-semibold text-slate-500">Line {index + 1}</div>{lineItems.length > 1 && <button type="button" onClick={() => setLineItems(current => current.filter((_, i) => i !== index))} className="text-[11px] text-rose-600">Remove line</button>}</div>
+              <div className="grid grid-cols-2 gap-3"><label className="col-span-2 text-xs text-slate-600">Description *<input required value={line.description} onChange={e => updateLine(index, 'description', e.target.value)} className="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm" /></label>
+              <label className="text-xs text-slate-600">Quantity *<input required type="number" min="0.0001" step="any" value={line.quantity} onChange={e => updateLine(index, 'quantity', e.target.value)} className="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm" /></label>
+              <label className="text-xs text-slate-600">Unit of measure *<input required value={line.uom} onChange={e => updateLine(index, 'uom', e.target.value)} className="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm" /></label>
+              <label className="col-span-2 text-xs text-slate-600">Estimated unit price (INR) *<input required type="number" min="0" step="any" value={line.unitPrice} onChange={e => updateLine(index, 'unitPrice', e.target.value)} className="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm" /></label></div>
+            </div>)}</div>
+          </div>
         </div>
         <div className="mt-5 flex justify-end gap-2"><button type="button" onClick={() => setShowForm(false)} className="rounded-md border border-slate-200 px-4 py-2 text-xs font-medium text-slate-600">Cancel</button><button type="submit" className="rounded-md bg-[#6161F5] px-4 py-2 text-xs font-semibold text-white">Save requisition</button></div>
       </form></div>}
