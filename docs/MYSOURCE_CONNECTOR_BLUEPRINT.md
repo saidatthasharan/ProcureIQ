@@ -102,13 +102,13 @@ These are reusable runtime primitives, not completed vendor integrations. No pro
 MySource now has a provider-specific client for the MyResoPlan ERP adapter:
 - Reads item and supplier catalogues through `GET /erp/v1/items` and `GET /erp/v1/suppliers`; it does not call ERPNext directly.
 - Includes a draft Purchase Order handoff through `POST /erp/v1/purchase-orders`, protected by an explicit server-side feature flag that defaults to disabled. The adapter creates a draft only and never submits it.
-- Adds a tenant-scoped Purchase Order status/detail read through `GET /erp/v1/purchase-orders/:id`; MySource requests the dedicated `purchase-orders:read` scope and validates the returned record identity and document status.
+- Adds tenant-scoped Purchase Order detail, Purchase Receipt list/detail and Purchase Invoice list/detail reads. Receipt lines preserve rejected quantities and PO-line lineage; invoice lines preserve PO and receipt references for three-way matching.
 - Signs a short-lived HS256 service JWT using the adapter's documented client ID, audience, tenant ID, scope and JTI contract.
 - Resolves the ERP tenant from a server-side JSON mapping keyed by the authenticated MySource organisation ID. A request cannot supply or override the ERP tenant. Duplicate assignment of one ERP tenant to multiple MySource organisations is rejected.
 - Exposes `GET /api/integrations/myresoplan/items` for operational reads only. Sandbox and AI Lab calls are blocked before network access and continue to use synthetic demo data.
-- Service tokens use least-privilege `items:read`, `suppliers:read`, `purchase-orders:read` or `purchase-orders:write` scopes and a two-minute lifetime. Provider errors are normalized without forwarding upstream response bodies.
+- Service tokens use least-privilege `items:read`, `suppliers:read`, `purchase-orders:read`, `purchase-orders:write`, `purchase-receipts:read` and `purchase-invoices:read` scopes and a two-minute lifetime. Provider errors are normalized without forwarding upstream response bodies.
 
-**Capability boundary:** the supplier, Purchase Order read and draft-PO endpoints are implemented on a separate MyResoPlan feature branch and are not yet merged or provisioned on any tenant. Requisition, receipt, supplier-invoice and invoice reconciliation operations remain out of scope. The MyResoPlan repository records its POC as not production-ready; no production connection is claimed here.
+**Capability boundary:** supplier, Purchase Order, Purchase Receipt and Purchase Invoice read endpoints plus draft-PO creation are implemented on a separate MyResoPlan feature branch and are not yet merged or provisioned on any tenant. MySource requisition intake is being built as a standalone workflow. ERP requisition handoff, receipt write-back, invoice posting and payments remain disabled. The MyResoPlan repository records its POC as not production-ready; no production connection is claimed here.
 
 ## MyCuRe dependency
 
