@@ -15,6 +15,9 @@ export interface MyResoPlanItemPage {
   limit: number;
   offset: number;
 }
+export interface MyResoPlanSupplier { id: string; name: string; type: string; group: string; country: string; disabled: boolean; }
+export interface MyResoPlanSupplierPage { data: MyResoPlanSupplier[]; limit: number; offset: number; }
+export interface MyResoPlanDraftPurchaseOrder { id: string; supplierId: string; status: string; docStatus: 'draft' | 'submitted' | 'cancelled'; scheduleDate: string; grandTotal: number; lines: Array<{itemCode:string;qty:number;rate:number;amount:number;warehouse?:string}>; }
 export interface MyResoPlanAdapterConfig {
   baseUrl: string;
   clientId: string;
@@ -90,14 +93,14 @@ export class MyResoPlanAdapterClient {
     }, fetchImpl);
   }
 
-  private serviceToken(tenantId: string, subject: string): string {
+  private serviceToken(tenantId: string, subject: string, scope = 'items:read'): string {
     const now = Math.floor(Date.now() / 1000);
     const header = b64url(JSON.stringify({ alg: 'HS256', typ: 'JWT', kid: this.#clientId }));
     const payload = b64url(JSON.stringify({
       iss: this.#clientId,
       aud: this.#audience,
       tenant_id: tenantId,
-      scope: 'items:read',
+      scope,
       iat: now,
       exp: now + 120,
       jti: randomUUID(),
@@ -105,6 +108,85 @@ export class MyResoPlanAdapterClient {
     }));
     const signature = createHmac('sha256', this.#signingKey).update(`${header}.${payload}`).digest();
     return `${header}.${payload}.${b64url(signature)}`;
+  }
+
+  async listSuppliers(
+    context: ConnectorRequestContext,
+    query: { search?: string; limit?: number; offset?: number } = {},
+  ): Promise<MyResoPlanSupplierPage> {
+    if (context.environmentScope !== 'operational') {
+      throw new ApiError(403, 'MYRESOPLAN_LIVE_READ_BLOCKED', 'Live MyResoPlan reads are disabled outside the operational environment.');
+    }
+    const tenantId = this.#tenantMap[context.orgId];
+    if (!tenantId) throw new ApiError(403, 'MYRESOPLAN_TENANT_NOT_MAPPED', 'No operator-approved MyResoPlan tenant is mapped to this MySource organisation.');
+    const requestedLimit = Number(query.limit ?? 20);
+    const requestedOffset = Number(query.offset ?? 0);
+    const limit = Number.isFinite(requestedLimit) ? Math.max(1, Math.min(100, Math.trunc(requestedLimit))) : 20;
+    const offset = Number.isFinite(requestedOffset) ? Math.max(0, Math.min(100_000, Math.trunc(requestedOffset))) : 0;
+    const url = new URL('/erp/v1/suppliers', this.#baseUrl);
+    if (query.search?.trim()) url.searchParams.set('search', query.search.trim().slice(0, 60));
+    url.searchParams.set('limit', String(limit));
+    url.searchParams.set('offset', String(offset));
+    const response = await this.request(url, this.serviceToken(tenantId, context.actorIdentity, 'suppliers:read'));
+    return this.parsePage<MyResoPlanSupplierPage>(response, 'supplier');
+  }
+
+  async createDraftPurchaseOrder(
+    context: ConnectorRequestContext,
+    body: { supplierId: string; scheduleDate: string; lines: Array<{ itemCode: string; qty: number; rate?: number; warehouse?: string }> },
+    idempotencyKey: string,
+  ): Promise<{ replayed: boolean; purchaseOrder: MyResoPlanDraftPurchaseOrder }> {
+    if (context.environmentScope !== 'operational') {
+      throw new ApiError(403, 'MYRESOPLAN_LIVE_WRITE_BLOCKED', 'Live MyResoPlan writes are disabled outside the operational environment.');
+    }
+    const tenantId = this.#tenantMap[context.orgId];
+    if (!tenantId) throw new ApiError(403, 'MYRESOPLAN_TENANT_NOT_MAPPED', 'No operator-approved MyResoPlan tenant is mapped to this MySource organisation.');
+    if (!/^[A-Za-z0-9._:-]{8,100}$/.test(idempotencyKey)) {
+      throw new ApiError(400, 'IDEMPOTENCY_KEY_INVALID', 'A valid Idempotency-Key is required for draft purchase-order creation.');
+    }
+    const url = new URL('/erp/v1/purchase-orders', this.#baseUrl);
+    const response = await this.request(url, this.serviceToken(tenantId, context.actorIdentity, 'purchase-orders:write'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'idempotency-key': idempotencyKey },
+      body: JSON.stringify(body),
+    });
+    let payload: unknown;
+    try { payload = await response.json(); }
+    catch { throw new ApiError(502, 'MYRESOPLAN_RESPONSE_INVALID', 'MyResoPlan adapter returned invalid JSON.'); }
+    if (!response.ok) throw new ApiError(response.status >= 500 ? 503 : 502, 'MYRESOPLAN_ADAPTER_REQUEST_FAILED', 'MyResoPlan adapter rejected the draft purchase-order request.');
+    const data = payload as MyResoPlanDraftPurchaseOrder;
+    if (!data || typeof data.id !== 'string' || data.docStatus !== 'draft') {
+      throw new ApiError(502, 'MYRESOPLAN_RESPONSE_INVALID', 'MyResoPlan adapter did not return a draft purchase order.');
+    }
+    return { replayed: response.headers.get('idempotent-replayed') === 'true', purchaseOrder: data };
+  }
+
+  private async request(url: URL, token: string, init: RequestInit = {}): Promise<Response> {
+    try {
+      const headers = new Headers(init.headers);
+      headers.set('accept', 'application/json');
+      headers.set('authorization', `Bearer ${token}`);
+      return await this.#fetch(url, {
+        ...init,
+        headers,
+        signal: AbortSignal.timeout(15_000),
+        redirect: 'error',
+      });
+    } catch {
+      throw new ApiError(502, 'MYRESOPLAN_ADAPTER_UNAVAILABLE', 'MyResoPlan adapter could not be reached. Sensitive connection details were suppressed.');
+    }
+  }
+
+  private async parsePage<T>(response: Response, label: string): Promise<T> {
+    if (!response.ok) throw new ApiError(response.status >= 500 ? 503 : 502, 'MYRESOPLAN_ADAPTER_REQUEST_FAILED', `MyResoPlan adapter rejected the ${label} request.`);
+    let payload: unknown;
+    try { payload = await response.json(); }
+    catch { throw new ApiError(502, 'MYRESOPLAN_RESPONSE_INVALID', 'MyResoPlan adapter returned invalid JSON.'); }
+    const page = payload as { data?: unknown; limit?: unknown; offset?: unknown };
+    if (!Array.isArray(page.data) || typeof page.limit !== 'number' || typeof page.offset !== 'number') {
+      throw new ApiError(502, 'MYRESOPLAN_RESPONSE_INVALID', `MyResoPlan adapter response did not match the ${label} catalogue contract.`);
+    }
+    return payload as T;
   }
 
   async listItems(
