@@ -188,3 +188,51 @@ it("draft purchase-order handoff is blocked in sandbox before any outbound reque
   );
   assert.equal(calls, 0);
 });
+
+it("purchase receipt and supplier invoice reads use dedicated scopes and preserve PO/receipt lineage", async () => {
+  const calls: Array<{ url: string; scope: string }> = [];
+  const fetchMock = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const token = decodeToken((new Headers(init?.headers).get('authorization') ?? '').replace(/^Bearer /, ''));
+    calls.push({ url: String(input), scope: String(token.payload.scope) });
+    if (String(input).includes('/purchase-receipts/')) {
+      return new Response(JSON.stringify({
+        id: 'MAT-PRE-0001', supplierId: 'SUP-001', purchaseOrderId: 'PUR-ORD-0001',
+        status: 'To Bill', docStatus: 'submitted', postingDate: '2027-01-01',
+        currency: 'INR', grandTotal: 1250,
+        lines: [{ itemCode: 'ITEM-001', quantity: 100, rejectedQuantity: 2, purchaseOrderId: 'PUR-ORD-0001' }],
+      }), { status: 200 });
+    }
+    if (String(input).includes('/purchase-invoices/')) {
+      return new Response(JSON.stringify({
+        id: 'PINV-0001', supplierId: 'SUP-001', supplierInvoiceNumber: 'ACME-2027-01',
+        supplierInvoiceDate: '2027-01-01', postingDate: '2027-01-02', dueDate: '2027-02-01',
+        status: 'Unpaid', docStatus: 'submitted', currency: 'INR', grandTotal: 1250,
+        outstandingAmount: 1250,
+        lines: [{ itemCode: 'ITEM-001', quantity: 100, rate: 12.5, amount: 1250, purchaseOrderId: 'PUR-ORD-0001', purchaseReceiptId: 'MAT-PRE-0001' }],
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ data: [], limit: 10, offset: 0 }), { status: 200 });
+  }) as typeof fetch;
+  const client = new MyResoPlanAdapterClient(config, fetchMock);
+  const receipts = await client.listPurchaseReceipts(context, { supplierId: 'SUP-001', limit: 10 });
+  assert.equal(receipts.data.length, 0);
+  const receipt = await client.getPurchaseReceipt(context, 'MAT-PRE-0001');
+  assert.equal(receipt.purchaseOrderId, 'PUR-ORD-0001');
+  const invoices = await client.listPurchaseInvoices(context, { supplierId: 'SUP-001' });
+  assert.equal(invoices.limit, 20);
+  const invoice = await client.getPurchaseInvoice(context, 'PINV-0001');
+  assert.equal(invoice.lines[0]?.purchaseReceiptId, 'MAT-PRE-0001');
+  assert.deepEqual(calls.map((call) => call.scope), ['purchase-receipts:read', 'purchase-receipts:read', 'purchase-invoices:read', 'purchase-invoices:read']);
+});
+
+it("receipt and invoice reads block sandbox and reject unsafe identifiers before outbound calls", async () => {
+  let calls = 0;
+  const fetchMock = (async () => { calls += 1; return new Response('{}'); }) as typeof fetch;
+  const client = new MyResoPlanAdapterClient(config, fetchMock);
+  await assert.rejects(() => client.getPurchaseReceipt({ ...context, environmentScope: 'sandbox' }, 'MAT-PRE-0001'),
+    (error: unknown) => error instanceof ApiError && error.code === 'MYRESOPLAN_LIVE_READ_BLOCKED');
+  await assert.rejects(() => client.getPurchaseInvoice(context, '../tenant-b'),
+    (error: unknown) => error instanceof ApiError && error.code === 'MYRESOPLAN_DOCUMENT_ID_INVALID');
+  assert.equal(calls, 0);
+});
+
