@@ -2124,6 +2124,25 @@ export default function App() {
             />
           )}
 
+          {activeWorkspace === 'integrations' && (
+            <div className="space-y-6">
+              <div className="flex flex-col md:flex-row md:items-end justify-between gap-3 border-b border-slate-200 pb-4">
+                <div>
+                  <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.16em] text-[#6161F5]"><Plug className="w-3.5 h-3.5" /> MyMark ecosystem</div>
+                  <h1 className="mt-1 text-2xl font-semibold tracking-tight text-[#18181B]">Integration control centre</h1>
+                  <p className="mt-1 text-sm text-slate-500">Connect procurement, finance, ERP, CRM and collaboration systems through governed adapters.</p>
+                </div>
+                <div className="flex items-center gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900"><ShieldCheck className="w-4 h-4" /> Live writes disabled · Sandbox enabled</div>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="bg-white border border-slate-200 rounded-lg p-4"><div className="text-xs text-slate-500">Connector catalogue</div><div className="mt-1 text-2xl font-semibold text-[#18181B]">15</div><div className="text-[11px] text-slate-400 mt-1">Priority A–C adapters</div></div>
+                <div className="bg-white border border-slate-200 rounded-lg p-4"><div className="text-xs text-slate-500">Verified live connections</div><div className="mt-1 text-2xl font-semibold text-[#18181B]">0</div><div className="text-[11px] text-slate-400 mt-1">No vendor credentials provisioned</div></div>
+                <div className="bg-white border border-slate-200 rounded-lg p-4"><div className="text-xs text-slate-500">Demo actions this session</div><div className="mt-1 text-2xl font-semibold text-[#18181B]">{auditLog.filter((entry) => entry.category === 'INTEGRATION_EVENT').length}</div><div className="text-[11px] text-slate-400 mt-1">Synthetic activity only</div></div>
+              </div>
+              <IntegrationControlCenter onNotify={showToast} onRecordDemoAction={() => recordAuditEvent({category: 'INTEGRATION_EVENT' as AuditActionCategory,actionTitle: 'Simulated connector activity',targetEntity: 'MySource Integration Sandbox',previousValue: 'idle',newValue: 'simulated_event',reasonOrComment: 'Demo-only connector interaction. No external system contacted.'})} />
+            </div>
+          )}
+
           {activeWorkspace === 'settings' && (
             <SettingsView
               scenarioConfig={scenarioConfig}

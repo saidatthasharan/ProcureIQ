@@ -327,7 +327,8 @@ export type AuditActionCategory =
   | 'APPROVAL_INVALIDATION'
   | 'SANDBOX_SCENARIO'
   | 'RAG_EVALUATION'
-  | 'DEMO_RESET';
+  | 'DEMO_RESET'
+  | 'INTEGRATION_EVENT';
 
 export interface AuditLogEntry {
   id: string;

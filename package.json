@@ -1,7 +1,7 @@
 {
-  "name": "react-example",
+  "name": "mysource",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
@@ -10,7 +10,9 @@
     "preview": "vite preview",
     "test": "node --import tsx --test src/server/__tests__/backend.test.ts",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
+    "verify": "npm run lint && npm test && npm run build"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",
@@ -25,7 +27,9 @@
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "recharts": "^3.10.1",
-    "vite": "^8.3.0"
+    "vite": "^8.3.0",
+    "@netlify/functions": "^3.1.10",
+    "serverless-http": "^3.2.0"
   },
   "devDependencies": {
     "@types/node": "^22.14.0",
@@ -37,5 +41,6 @@
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
     "@types/express": "^4.17.21"
-  }
+  },
+  "description": "MySource by MyMark — Enterprise Procurement Intelligence Platform"
 }

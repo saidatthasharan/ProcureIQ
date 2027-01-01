@@ -1,0 +1,87 @@
+# MySource — Enterprise Connector Blueprint
+
+**Product:** MySource (formerly ProcureIQ)  
+**Parent ecosystem:** MyMark  
+**Status:** Architecture baseline and implementation contract  
+**Date:** 2027-01-01
+
+## Product boundary
+
+MySource is the MyMark procurement intelligence application. It remains an independently deployed application, API, database, tenant boundary, and release train. It must not share a database schema, service-role credential, storage bucket, or authentication secret with MyResoPlan ERP or MyCuRe CRM.
+
+## Core workflow
+
+1. Requisition / procurement intake and budget context.
+2. RFx package creation, line-item specification and governed supplier invitation.
+3. Supplier portal, response capture, clarification and immutable document versions.
+4. Multi-format extraction (PDF, XLSX, DOCX, CSV, EML, PNG/JPG) with evidence references, confidence scoring and exception queue.
+5. Deterministic normalization (UOM, FX, freight, GST, discounts) and mandatory quality / compliance gating.
+6. Comparable bid matrix, scenario optimization and split/single source recommendations.
+7. Segregated approvals, decision fingerprint and immutable audit events.
+8. Contract / PO handoff through a durable, idempotent integration outbox.
+9. Supplier performance, spend analysis, savings evidence and procurement reporting.
+
+The existing engine owns financial arithmetic, vendor eligibility, award allocation and decision fingerprinting. LLM output is assistive only: it may extract, classify, summarise and cite evidence; it cannot calculate commercial totals, waive controls, approve awards, or trigger a live PO.
+
+## Integration pattern
+
+Every connector implements an anti-corruption adapter over a canonical MySource model. Connector secrets stay server-side. Each write is staged as a durable outbox event with an idempotency key and approval reference. The adapter tracks `pending`, `sent`, `acknowledged`, `retryable_error`, `permanent_error`, or `disabled`. Retries are bounded and observable. Webhooks are authenticated, timestamp-checked, replay-protected and tenant-bound.
+
+### Priority A — ERP / finance / procurement
+
+- MyResoPlan (ERPNext/Frappe through the existing MyResoPlan adapter boundary): suppliers, item masters, cost centres, budgets, purchase orders, receipts, invoices and vendor ledger references.
+- SAP S/4HANA: Business Partner, Material, Purchase Requisition, RFQ, Purchase Order, Supplier Invoice APIs; OAuth2/client certificate where configured.
+- Oracle Fusion Cloud Procurement: suppliers, requisitions, negotiations, purchase orders, supplier qualification and invoices.
+- Microsoft Dynamics 365 Finance & Supply Chain: vendors, products, purchase requisitions, purchase orders, receipts, invoices; OAuth2 / Entra ID.
+- NetSuite: vendors, items, purchase orders and bills via SuiteTalk REST; token-based authentication / OAuth2.
+- Coupa: suppliers, requisitions, sourcing events, POs and invoices via supported APIs; OAuth2 / API key where tenant permits.
+- QuickBooks Online and Xero: downstream accounting export / PO, bill and supplier references; OAuth2.
+- Stripe: subscription billing only (not supplier sourcing or purchase-order authority).
+
+### Priority B — CRM / collaboration / productivity
+
+- MyCuRe, HubSpot, Salesforce, Dynamics CRM: account, contact and supplier relationship references only; avoid treating CRM as procurement system of record.
+- Google Workspace / Microsoft 365: email invitations, calendar milestones, file exchange and notifications. Supplier-originated email must be verified before it changes a sourcing record.
+- Slack / Microsoft Teams: alerts and approval reminders, not approval authority unless the MySource approval service verifies the signed decision.
+
+### Priority C — data and identity
+
+- Nhost (existing dedicated ProcureIQ project) or a separately provisioned MySource Supabase project for PostgreSQL, auth and private document storage.
+- S3-compatible private object storage for immutable supplier files.
+- Gemini provider via server-side API only for extraction / embedding and grounded synthesis.
+- SSO / OIDC / SAML provider with server-side JWT verification and database-backed membership/RBAC.
+
+## Canonical records & ownership
+
+Canonical objects include Organisation, Membership, Supplier, Requisition, RFxEvent, RFxLineItem, SupplierInvitation, SupplierSubmission, SupplierDocument, DocumentVersion, ExtractionJob, ExtractedQuote, NormalizedQuote, Exception, EvaluationCriteria, ScenarioSimulation, AwardRecommendation, ApprovalStage, IntegrationConnection, IntegrationEvent, ContractReference, PurchaseOrderReference, ReceiptReference, InvoiceReference and AuditEvent.
+
+External IDs are stored with `(tenant_id, provider, object_type, external_id)` uniqueness. The connector must never overwrite internal identifiers or silently merge cross-tenant entities.
+
+## Connector lifecycle
+
+`not_configured -> configured -> test_pending -> verified | failed -> enabled | disabled`
+
+A successful connectivity test proves only API reachability and scoped permission introspection; it does not mean production sync is enabled. Production writes require a named tenant, least-privilege scope, field mapping review, dry-run preview, an approver, an idempotency key and an explicit enablement action.
+
+## Demo contract
+
+Sandbox records are synthetic, persistent only within the sandbox store, labelled as demo, and physically/logically separated from operational scope. Connector demos return deterministic fixtures and an activity log labelled `SIMULATED`. No third-party API is contacted and no email, supplier invitation, PO, invoice, payment or notification is sent.
+
+## Netlify deployment contract
+
+- Static React/Vite SPA is published from `dist`.
+- Existing Express API is wrapped in `netlify/functions/api.ts`; `/api/*` is rewritten to that function.
+- All provider secrets are configured as Netlify environment variables; never use `VITE_` prefixes for server secrets.
+- Database-backed production authentication and persistent PostgreSQL are mandatory. The app must not silently use in-memory persistence in production.
+- Deploy previews are treated as non-production and use isolated sandbox credentials/data only.
+- Netlify Functions execution limits, body size and binary document handling must be verified with live file tests before go-live.
+
+## Production release gates
+
+1. Run CI (test, typecheck, build) on every PR.
+2. Verify Netlify function deployment and `/api/health` runtime telemetry.
+3. Connect the dedicated MySource Nhost project (`ywwvkivogfhgkwnzprie`, ap-south-1) or provision a dedicated Supabase project; do not use unrelated MyMark databases.
+4. Execute authenticated tenant-isolation, RLS, storage integrity and live provider tests.
+5. Validate each connector against a dedicated vendor sandbox account and record scopes and test evidence.
+6. Run a complete synthetic sourcing journey and verify award fingerprint, sequential approvals and outbox idempotency.
+7. Security review, legal/vendor API review, operational runbook and explicit go-live approval.
