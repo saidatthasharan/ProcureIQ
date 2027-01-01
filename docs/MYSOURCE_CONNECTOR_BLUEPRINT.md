@@ -102,16 +102,17 @@ These are reusable runtime primitives, not completed vendor integrations. No pro
 MySource now has a provider-specific client for the MyResoPlan ERP adapter:
 - Reads item and supplier catalogues through `GET /erp/v1/items` and `GET /erp/v1/suppliers`; it does not call ERPNext directly.
 - Includes a draft Purchase Order handoff through `POST /erp/v1/purchase-orders`, protected by an explicit server-side feature flag that defaults to disabled. The adapter creates a draft only and never submits it.
+- Adds a tenant-scoped Purchase Order status/detail read through `GET /erp/v1/purchase-orders/:id`; MySource requests the dedicated `purchase-orders:read` scope and validates the returned record identity and document status.
 - Signs a short-lived HS256 service JWT using the adapter's documented client ID, audience, tenant ID, scope and JTI contract.
 - Resolves the ERP tenant from a server-side JSON mapping keyed by the authenticated MySource organisation ID. A request cannot supply or override the ERP tenant. Duplicate assignment of one ERP tenant to multiple MySource organisations is rejected.
 - Exposes `GET /api/integrations/myresoplan/items` for operational reads only. Sandbox and AI Lab calls are blocked before network access and continue to use synthetic demo data.
-- Service tokens use least-privilege `items:read`, `suppliers:read` or `purchase-orders:write` scopes and a two-minute lifetime. Provider errors are normalized without forwarding upstream response bodies.
+- Service tokens use least-privilege `items:read`, `suppliers:read`, `purchase-orders:read` or `purchase-orders:write` scopes and a two-minute lifetime. Provider errors are normalized without forwarding upstream response bodies.
 
-**Capability boundary:** the new supplier and draft-PO endpoints are implemented on a separate MyResoPlan feature branch and are not yet merged or provisioned on any tenant. Requisition, receipt, supplier-invoice and invoice reconciliation operations remain out of scope. The MyResoPlan repository records its POC as not production-ready; no production connection is claimed here.
+**Capability boundary:** the supplier, Purchase Order read and draft-PO endpoints are implemented on a separate MyResoPlan feature branch and are not yet merged or provisioned on any tenant. Requisition, receipt, supplier-invoice and invoice reconciliation operations remain out of scope. The MyResoPlan repository records its POC as not production-ready; no production connection is claimed here.
 
 ## MyCuRe dependency
 
-MyCuRe's existing documented ERP integration is an unmerged CRM branch and is designed for MyCuRe-to-MyResoPlan account/customer and won-opportunity sales-order flows. It is not yet a published MySource-facing supplier-management API or machine-to-machine contract. MySource therefore does not call MyCuRe's database, Firebase client SDK or internal CRM endpoints directly. A dedicated MyCuRe service API (scoped machine identity, supplier/company/contact read contract, tenant mapping, audit and rate limits) must be approved and released before this connector can move beyond its catalogue entry.
+MyCuRe's MySource-facing supplier service API is implemented in [MyMark CRM PR #9](https://github.com/saidatthasharan/MyMark_CRM/pull/9). It exposes tenant-mapped, read-only supplier organisation and active contact records through a short-lived HS256 service identity with the exact `suppliers:read` scope. MyCuRe workspace administrators classify supplier accounts through an audited permission-gated endpoint. MySource calls the CRM only through its server-side client; it never calls the CRM database or Firebase client SDK. The PR is still unmerged, and a live handshake requires dedicated service credentials, an operator-approved tenant mapping and an enabled MyCuRe workspace integration.
 
 ## MyCuRe supplier directory connector (implemented service slice)
 
