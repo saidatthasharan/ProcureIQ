@@ -78,7 +78,7 @@ export function RequisitionsView({ environmentScope, onNotify }: { environmentSc
         id: `DEMO-REQ-${Date.now()}`, code: `REQ-DEMO-${String(rows.length + 1).padStart(3, '0')}`,
         title, description: '', businessUnit, costCentre, currency: 'INR', requestedBy, needByDate,
         justification, status: 'draft', estimatedTotal: line.quantity * line.estimatedUnitPrice,
-        createdAt: new Date().toISOString(), lines: [{ ...line, id: `DEMO-LINE-${Date.now()}`, lineNumber: 1 }],
+        createdAt: new Date().toISOString(), lines: [{ ...line, itemCode: '', category: '', id: `DEMO-LINE-${Date.now()}`, lineNumber: 1 }],
       };
       setRows((current) => [demo, ...current]); setSelected(demo);
       onNotify('Demo requisition created locally. No production data or external system was contacted.', 'success');
