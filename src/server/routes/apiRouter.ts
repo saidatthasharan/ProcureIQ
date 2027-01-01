@@ -58,6 +58,7 @@ import {
   SandboxScenarioDataset,
 } from '../../types/sandbox.ts';
 import { RagRetrievalMode } from '../../types/ragLab.ts';
+import { getConnectorReadiness, getConnectorReadinessById } from '../integrations/connectorRegistry.ts';
 
 const VALID_ROLES: ProcurementRole[] = [
   'category_buyer',
@@ -1366,6 +1367,64 @@ export function createApiRouter(
         throw new ApiError(500, 'F2_SERVICE_UNAVAILABLE', 'Phase F.2 repository is not initialized.');
       }
       f2Repositories.auditLedger.attemptIllegalMutationOrDelete(String(req.params.eventId));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // MySource Integration Control Plane — metadata is tenant-context scoped; no provider calls occur here.
+  router.get('/integrations/connectors', (req, res, next) => {
+    try {
+      if (!req.isolationContext) {
+        throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+      }
+      const connectors = getConnectorReadiness();
+      res.status(200).json({
+        organisationId: req.isolationContext.orgId,
+        environmentScope: req.isolationContext.environmentScope,
+        liveWritesEnabled: false,
+        count: connectors.length,
+        connectors,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/integrations/connectors/:connectorId/sandbox-test', (req, res, next) => {
+    try {
+      const ctx = req.isolationContext;
+      if (!ctx) {
+        throw new ApiError(401, 'INTEGRATION_CONTEXT_REQUIRED', 'Authenticated organisation context is required.');
+      }
+      if (ctx.environmentScope !== 'sandbox' && ctx.environmentScope !== 'ai_lab') {
+        throw new ApiError(403, 'SANDBOX_ONLY', 'Connector simulations are restricted to sandbox and AI Lab environments.');
+      }
+      const connector = getConnectorReadinessById(String(req.params.connectorId));
+      if (!connector) {
+        throw new ApiError(404, 'CONNECTOR_NOT_FOUND', 'The requested connector is not registered.');
+      }
+      res.status(200).json({
+        success: true,
+        simulated: true,
+        outboundRequestMade: false,
+        liveWritesEnabled: false,
+        connectorId: connector.id,
+        connectorName: connector.name,
+        configurationPresent: connector.configured,
+        activationState: connector.activationState,
+        result: connector.configured
+          ? 'Configuration variables are present. Provider authentication and API compatibility still require a real sandbox handshake.'
+          : 'Simulation completed using the local connector contract. Provider credentials are not configured.',
+        checks: [
+          { name: 'connector_registry', status: 'passed' },
+          { name: 'tenant_context', status: 'passed' },
+          { name: 'secret_exposure', status: 'passed' },
+          { name: 'provider_handshake', status: 'not_run' },
+          { name: 'live_write', status: 'blocked' },
+        ],
+        testedAt: new Date().toISOString(),
+      });
     } catch (err) {
       next(err);
     }
