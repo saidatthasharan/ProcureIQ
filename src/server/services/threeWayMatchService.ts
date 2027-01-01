@@ -43,7 +43,7 @@ export interface ThreeWayMatchResult {
 
 const SCALE = 10_000n;
 function scaled(value: number, field: string): bigint {
-  if (!Number.isFinite(value) || value < 0) throw new ApiError(422, 'THREE_WAY_MATCH_INPUT_INVALID', `${field} must be a finite non-negative number.`);
+  if (!Number.isFinite(value) || value < 0 || value > 1_000_000_000_000_000) throw new ApiError(422, 'THREE_WAY_MATCH_INPUT_INVALID', `${field} must be a finite, non-negative number within the supported precision range.`);
   const fixed = value.toFixed(4);
   const [whole = '0', fraction = '0000'] = fixed.split('.');
   return BigInt(whole) * SCALE + BigInt(fraction.padEnd(4, '0').slice(0, 4));
