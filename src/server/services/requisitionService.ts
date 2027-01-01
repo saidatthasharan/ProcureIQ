@@ -112,6 +112,23 @@ export function validateCreateRequisitionInput(input: unknown): CreateRequisitio
   };
 }
 
+export interface RequisitionApprovalStageState { stageOrder: number; requiredRole: string; status: string; }
+
+export function nextRequisitionApprovalStage(stages: RequisitionApprovalStageState[]): RequisitionApprovalStageState | undefined {
+  return [...stages].filter((stage) => stage.status === 'pending').sort((a, b) => a.stageOrder - b.stageOrder)[0];
+}
+
+export function assertRequisitionApprovalActor(
+  stage: RequisitionApprovalStageState,
+  actorRole: string,
+  actorIdentity: string,
+  requesterIdentity: string | null
+): void {
+  if (!requesterIdentity) throw new ApiError(409, 'REQUISITION_REQUESTER_IDENTITY_MISSING', 'This requisition has no verified requester identity and cannot enter approval.');
+  if (requesterIdentity === actorIdentity) throw new ApiError(403, 'REQUISITION_SELF_APPROVAL_BLOCKED', 'The requisition requester cannot approve their own requisition.');
+  if (stage.requiredRole !== actorRole) throw new ApiError(403, 'REQUISITION_APPROVER_ROLE_MISMATCH', `The next approval stage requires the ${stage.requiredRole} role.`);
+}
+
 export class RequisitionService {
   constructor(private readonly pool: IPostgresPool, private readonly appRole = 'procureiq_app') {}
 
@@ -235,13 +252,16 @@ export class RequisitionService {
       if (requisition.status !== 'in_review') throw new ApiError(409, 'REQUISITION_NOT_IN_REVIEW', 'Only requisitions in review can receive approval decisions.');
       if (!requisition.requester_identity) throw new ApiError(409, 'REQUISITION_REQUESTER_IDENTITY_MISSING', 'This legacy requisition has no verified requester identity and cannot enter approval.');
       if (requisition.requester_identity === ctx.actorIdentity) throw new ApiError(403, 'REQUISITION_SELF_APPROVAL_BLOCKED', 'The requisition requester cannot approve their own requisition.');
-      const pending = await client.query<{ id: string; stage_order: number; required_role: string }>(
-        "SELECT id,stage_order,required_role FROM public.requisition_approval_stages WHERE requisition_id=$1 AND org_id=$2 AND environment_scope=$3 AND status='pending' ORDER BY stage_order LIMIT 1 FOR UPDATE",
+      const pending = await client.query<{ id: string; stage_order: number; required_role: string; status: string }>(
+        "SELECT id,stage_order,required_role,status FROM public.requisition_approval_stages WHERE requisition_id=$1 AND org_id=$2 AND environment_scope=$3 AND status='pending' ORDER BY stage_order LIMIT 1 FOR UPDATE",
         [id, ctx.orgId, ctx.environmentScope]
       );
       const stage = pending.rows[0];
       if (!stage) throw new ApiError(409, 'REQUISITION_APPROVAL_COMPLETE', 'No pending approval stage remains.');
-      if (stage.required_role !== ctx.actorRole) throw new ApiError(403, 'REQUISITION_APPROVER_ROLE_MISMATCH', `The next approval stage requires the ${stage.required_role} role.`);
+      assertRequisitionApprovalActor(
+        { stageOrder: Number(stage.stage_order), requiredRole: stage.required_role, status: stage.status },
+        ctx.actorRole, ctx.actorIdentity, requisition.requester_identity
+      );
       const stageStatus = decision === 'approve' ? 'approved' : 'rejected';
       await client.query(
         'UPDATE public.requisition_approval_stages SET status=$1,approver_identity=$2,decided_at=NOW(),comment=$3 WHERE id=$4 AND org_id=$5 AND environment_scope=$6',
