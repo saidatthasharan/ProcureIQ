@@ -18,6 +18,32 @@ export interface MyResoPlanItemPage {
 export interface MyResoPlanSupplier { id: string; name: string; type: string; group: string; country: string; disabled: boolean; }
 export interface MyResoPlanSupplierPage { data: MyResoPlanSupplier[]; limit: number; offset: number; }
 export interface MyResoPlanDraftPurchaseOrder { id: string; supplierId: string; status: string; docStatus: 'draft' | 'submitted' | 'cancelled'; scheduleDate: string; grandTotal: number; lines: Array<{itemCode:string;qty:number;rate:number;amount:number;warehouse?:string}>; }
+export interface MyResoPlanPurchaseReceipt {
+  id: string;
+  supplierId: string;
+  purchaseOrderId: string | null;
+  status: string;
+  docStatus: 'draft' | 'submitted' | 'cancelled';
+  postingDate: string;
+  currency: string;
+  grandTotal: number;
+  lines: Array<{ itemCode: string; quantity: number; rejectedQuantity: number; warehouse?: string; purchaseOrderId?: string | null; purchaseOrderLineId?: string | null }>;
+}
+export interface MyResoPlanPurchaseInvoice {
+  id: string;
+  supplierId: string;
+  supplierInvoiceNumber: string | null;
+  supplierInvoiceDate: string | null;
+  postingDate: string;
+  dueDate: string;
+  status: string;
+  docStatus: 'draft' | 'submitted' | 'cancelled';
+  currency: string;
+  grandTotal: number;
+  outstandingAmount: number;
+  lines: Array<{ itemCode: string; quantity: number; rate: number; amount: number; purchaseOrderId?: string | null; purchaseReceiptId?: string | null; purchaseOrderLineId?: string | null }>;
+}
+export interface MyResoPlanDocumentPage<T> { data: T[]; limit: number; offset: number; }
 export interface MyResoPlanAdapterConfig {
   baseUrl: string;
   clientId: string;
@@ -155,6 +181,86 @@ export class MyResoPlanAdapterClient {
       throw new ApiError(502, 'MYRESOPLAN_RESPONSE_INVALID', 'MyResoPlan adapter response did not match the purchase-order contract.');
     }
     return order;
+  }
+
+  async listPurchaseReceipts(
+    context: ConnectorRequestContext,
+    query: { supplierId?: string; limit?: number; offset?: number } = {},
+  ): Promise<MyResoPlanDocumentPage<Pick<MyResoPlanPurchaseReceipt, 'id' | 'supplierId' | 'status' | 'docStatus' | 'postingDate' | 'currency' | 'grandTotal'>>> {
+    return this.listProcurementDocuments(context, '/erp/v1/purchase-receipts', 'purchase-receipts:read', query);
+  }
+
+  async getPurchaseReceipt(context: ConnectorRequestContext, id: string): Promise<MyResoPlanPurchaseReceipt> {
+    return this.getProcurementDocument(context, '/erp/v1/purchase-receipts', 'purchase-receipts:read', id, 'purchase receipt');
+  }
+
+  async listPurchaseInvoices(
+    context: ConnectorRequestContext,
+    query: { supplierId?: string; limit?: number; offset?: number } = {},
+  ): Promise<MyResoPlanDocumentPage<Pick<MyResoPlanPurchaseInvoice, 'id' | 'supplierId' | 'supplierInvoiceNumber' | 'supplierInvoiceDate' | 'postingDate' | 'dueDate' | 'status' | 'docStatus' | 'currency' | 'grandTotal' | 'outstandingAmount'>>> {
+    return this.listProcurementDocuments(context, '/erp/v1/purchase-invoices', 'purchase-invoices:read', query);
+  }
+
+  async getPurchaseInvoice(context: ConnectorRequestContext, id: string): Promise<MyResoPlanPurchaseInvoice> {
+    return this.getProcurementDocument(context, '/erp/v1/purchase-invoices', 'purchase-invoices:read', id, 'purchase invoice');
+  }
+
+  private async listProcurementDocuments<T>(
+    context: ConnectorRequestContext,
+    path: string,
+    scope: string,
+    query: { supplierId?: string; limit?: number; offset?: number },
+  ): Promise<MyResoPlanDocumentPage<T>> {
+    this.assertOperationalContext(context);
+    const tenantId = this.resolveTenant(context.orgId);
+    const limit = Math.max(1, Math.min(100, Math.trunc(Number(query.limit ?? 20) || 20)));
+    const offset = Math.max(0, Math.min(100_000, Math.trunc(Number(query.offset ?? 0) || 0)));
+    const url = new URL(path, this.#baseUrl);
+    if (query.supplierId?.trim()) url.searchParams.set('supplierId', query.supplierId.trim().slice(0, 140));
+    url.searchParams.set('limit', String(limit));
+    url.searchParams.set('offset', String(offset));
+    const response = await this.request(url, this.serviceToken(tenantId, context.actorIdentity, scope));
+    return this.parsePage<MyResoPlanDocumentPage<T>>(response, 'procurement document');
+  }
+
+  private async getProcurementDocument<T>(
+    context: ConnectorRequestContext,
+    path: string,
+    scope: string,
+    id: string,
+    label: string,
+  ): Promise<T> {
+    this.assertOperationalContext(context);
+    const tenantId = this.resolveTenant(context.orgId);
+    if (!/^[^<>/]{1,140}$/.test(id) || /[\\x00-\\x1f]/.test(id)) {
+      throw new ApiError(400, 'MYRESOPLAN_DOCUMENT_ID_INVALID', `MyResoPlan ${label} ID is invalid.`);
+    }
+    const response = await this.request(new URL(`${path}/${encodeURIComponent(id)}`, this.#baseUrl), this.serviceToken(tenantId, context.actorIdentity, scope));
+    let payload: unknown;
+    try { payload = await response.json(); }
+    catch { throw new ApiError(502, 'MYRESOPLAN_RESPONSE_INVALID', `MyResoPlan adapter returned invalid ${label} JSON.`); }
+    if (!response.ok) {
+      const status = response.status === 404 ? 404 : response.status >= 500 ? 503 : 502;
+      throw new ApiError(status, 'MYRESOPLAN_ADAPTER_REQUEST_FAILED', `MyResoPlan adapter rejected or could not complete the ${label} lookup.`);
+    }
+    const record = payload as { id?: unknown; docStatus?: unknown; lines?: unknown };
+    if (!record || record.id !== id || !Array.isArray(record.lines) ||
+        !['draft', 'submitted', 'cancelled'].includes(String(record.docStatus))) {
+      throw new ApiError(502, 'MYRESOPLAN_RESPONSE_INVALID', `MyResoPlan adapter response did not match the ${label} contract.`);
+    }
+    return payload as T;
+  }
+
+  private assertOperationalContext(context: ConnectorRequestContext): void {
+    if (context.environmentScope !== 'operational') {
+      throw new ApiError(403, 'MYRESOPLAN_LIVE_READ_BLOCKED', 'Live MyResoPlan reads are disabled outside the operational environment.');
+    }
+  }
+
+  private resolveTenant(orgId: string): string {
+    const tenantId = this.#tenantMap[orgId];
+    if (!tenantId) throw new ApiError(403, 'MYRESOPLAN_TENANT_NOT_MAPPED', 'No operator-approved MyResoPlan tenant is mapped to this MySource organisation.');
+    return tenantId;
   }
 
   async createDraftPurchaseOrder(
