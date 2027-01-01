@@ -33,6 +33,7 @@ import {
   Moon,
   Sun,
   Plug,
+  ShieldCheck,
 } from 'lucide-react';
 import {
   WorkspaceId,
