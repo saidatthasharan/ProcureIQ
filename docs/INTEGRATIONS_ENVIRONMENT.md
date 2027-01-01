@@ -46,3 +46,13 @@ Each connector's required `MYSOURCE_*` environment variable names are listed in 
 Provider-specific OAuth flows, tenant mappings, token encryption/storage, webhook verification and contract tests must be completed before a provider can be called production-connected.
 
 OAuth-based providers also require a provider-approved token endpoint URL (for example, the provider's tenant-specific OAuth endpoint). The registry treats missing token URL configuration as incomplete. Do not copy a generic endpoint from an example into production; use the exact endpoint documented for the customer's provider tenant and region.
+
+### MyResoPlan adapter
+
+For the read-only item catalogue connector, configure:
+- `MYSOURCE_MYRESOPLAN_BASE_URL`: HTTPS URL of the MyMark ERPNext Adapter gateway, not an ERPNext site URL.
+- `MYSOURCE_MYRESOPLAN_CLIENT_ID` and `MYSOURCE_MYRESOPLAN_CLIENT_SECRET`: the MySource caller identity and its HS256 service-token signing key registered in the adapter's client registry. Use a dedicated key for each environment.
+- `MYSOURCE_MYRESOPLAN_TENANT_MAP_JSON`: operator-managed JSON object mapping authenticated MySource organisation IDs to unique MyResoPlan adapter tenant IDs. Never accept this mapping from a workspace user or request payload.
+- `MYSOURCE_MYRESOPLAN_ADAPTER_AUDIENCE`: defaults to `mymark-erp-adapter`.
+
+Only `items:read` is currently called. Supplier, purchase-order, receipt and supplier-invoice APIs are not available in the current adapter contract and must not be assumed. The connector must be verified against a dedicated adapter sandbox before enabling production reads.
