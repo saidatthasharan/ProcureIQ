@@ -11,6 +11,7 @@ type Requisition = {
   costCentre: string; currency: string; requestedBy: string; needByDate: string;
   justification: string; status: string; estimatedTotal: number; createdAt: string;
   submittedAt?: string | null; lines: RequisitionLine[];
+  approvals?: Array<{ id: string; stageOrder: number; requiredRole: string; status: string; approverIdentity?: string | null; decidedAt?: string | null; comment?: string | null }>;
 };
 
 const DEMO_REQUISITIONS: Requisition[] = [
@@ -19,7 +20,7 @@ const DEMO_REQUISITIONS: Requisition[] = [
     description: 'Quarterly replenishment for Hyderabad production.', businessUnit: 'Operations',
     costCentre: 'HYD-OPS-01', currency: 'INR', requestedBy: 'Ananya Sharma',
     needByDate: '2027-02-15', justification: 'Maintain production continuity and approved safety stock.',
-    status: 'draft', estimatedTotal: 142500,
+    status: 'draft', estimatedTotal: 142500, approvals: [],
     createdAt: '2027-01-01T09:00:00.000Z',
     lines: [
       { id: 'DEMO-L1', lineNumber: 1, itemCode: 'PKG-001', description: '5-ply corrugated cartons', category: 'Packaging', quantity: 1500, uom: 'Box', estimatedUnitPrice: 72, currency: 'INR' },
@@ -100,11 +101,36 @@ export function RequisitionsView({ environmentScope, onNotify }: { environmentSc
     setNeedByDate(''); setJustification(''); setLineDescription(''); setQuantity('1'); setUnitPrice('0');
   };
 
+  const decideApproval = async (row: Requisition, decision: 'approve' | 'reject') => {
+    if (isSandbox) {
+      const next = (row.approvals || []).find(stage => stage.status === 'pending');
+      if (!next) return;
+      const approvals = (row.approvals || []).map(stage => stage.id === next.id ? { ...stage, status: decision === 'approve' ? 'approved' : 'rejected', approverIdentity: 'Demo approver', decidedAt: new Date().toISOString(), comment: 'Sandbox decision' } : stage);
+      const status = decision === 'reject' ? 'rejected' : approvals.every(stage => stage.status === 'approved') ? 'approved' : 'in_review';
+      const updated = { ...row, approvals, status };
+      setRows(current => current.map(item => item.id === row.id ? updated : item)); setSelected(updated);
+      onNotify('Approval decision simulated locally. No production approval was recorded.', 'success'); return;
+    }
+    try {
+      const response = await fetch(`/api/requisitions/${encodeURIComponent(row.id)}/approvals`, {
+        method: 'POST', credentials: 'include',
+        headers: { 'content-type': 'application/json', 'x-procureiq-env': 'operational' },
+        body: JSON.stringify({ decision }),
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload?.error?.message || payload?.message || 'Unable to record approval decision.');
+      setRows(current => current.map(item => item.id === row.id ? payload.requisition : item));
+      setSelected(payload.requisition);
+      onNotify(decision === 'approve' ? 'Approval decision recorded.' : 'Requisition rejected and workflow stopped.', 'success');
+    } catch (error) { onNotify(error instanceof Error ? error.message : 'Unable to record approval decision.', 'warning'); }
+  };
+
   const submit = async (row: Requisition) => {
     if (isSandbox) {
-      setRows((current) => current.map((item) => item.id === row.id ? { ...item, status: 'submitted' } : item));
-      setSelected({ ...row, status: 'submitted' });
-      onNotify('Demo requisition submitted in the simulation. No approval or ERP transaction was triggered.', 'success'); return;
+      const updated = { ...row, status: 'in_review', approvals: [{ id: `${row.id}-AP1`, stageOrder: 1, requiredRole: 'procurement_head', status: 'pending' }, { id: `${row.id}-AP2`, stageOrder: 2, requiredRole: 'finance_controller', status: 'pending' }] };
+      setRows((current) => current.map((item) => item.id === row.id ? updated : item));
+      setSelected(updated);
+      onNotify('Demo requisition entered a simulated two-stage approval workflow. No production approval or ERP transaction was triggered.', 'success'); return;
     }
     try {
       const response = await fetch(`/api/requisitions/${encodeURIComponent(row.id)}/submit`, {
@@ -164,7 +190,8 @@ export function RequisitionsView({ environmentScope, onNotify }: { environmentSc
             <div className="flex items-start justify-between gap-3"><div><div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Requisition detail</div><h2 className="mt-1 text-base font-semibold text-slate-900">{selected.title}</h2><p className="mt-1 text-xs text-slate-500">{selected.code}</p></div><span className="rounded-full bg-slate-100 px-2 py-1 text-[10px] capitalize text-slate-600">{selected.status.replace(/_/g, ' ')}</span></div>
             <div className="mt-4 grid grid-cols-2 gap-3 text-xs"><div><div className="text-slate-400">Business unit</div><div className="mt-1 font-medium text-slate-700">{selected.businessUnit}</div></div><div><div className="text-slate-400">Cost centre</div><div className="mt-1 font-medium text-slate-700">{selected.costCentre}</div></div><div><div className="text-slate-400">Requester</div><div className="mt-1 font-medium text-slate-700">{selected.requestedBy}</div></div><div><div className="text-slate-400">Need by</div><div className="mt-1 font-medium text-slate-700">{selected.needByDate}</div></div></div>
             <div className="mt-5 border-t border-slate-100 pt-4"><div className="text-xs font-semibold text-slate-800">Requested lines</div><div className="mt-2 space-y-2">{selected.lines.map((line, index) => <div key={line.id || index} className="rounded-lg bg-slate-50 p-3 text-xs"><div className="font-medium text-slate-800">{line.description}</div><div className="mt-1 text-slate-500">{line.quantity} {line.uom} × {money(line.estimatedUnitPrice, line.currency)}</div></div>)}</div></div>
-            <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-4"><div><div className="text-[10px] text-slate-400">Estimated total</div><div className="mt-1 text-lg font-semibold text-slate-900">{money(selected.estimatedTotal, selected.currency)}</div></div>{selected.status === 'draft' && <button onClick={() => void submit(selected)} className="inline-flex items-center gap-2 rounded-md bg-slate-900 px-3 py-2 text-xs font-medium text-white"><Send className="h-3.5 w-3.5" /> Submit</button>}</div>
+            {selected.approvals && selected.approvals.length > 0 && <div className="mt-4 border-t border-slate-100 pt-4"><div className="text-xs font-semibold text-slate-800">Approval workflow</div><div className="mt-2 space-y-2">{selected.approvals.map(stage => <div key={stage.id} className="flex items-center justify-between rounded-lg bg-slate-50 px-3 py-2 text-xs"><div><div className="font-medium capitalize text-slate-700">{stage.requiredRole.replace(/_/g, ' ')}</div>{stage.approverIdentity && <div className="mt-0.5 text-[10px] text-slate-400">Decided by {stage.approverIdentity}</div>}</div><span className="rounded-full bg-white px-2 py-1 text-[10px] capitalize text-slate-600">{stage.status}</span></div>)}</div></div>}
+            <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-4"><div><div className="text-[10px] text-slate-400">Estimated total</div><div className="mt-1 text-lg font-semibold text-slate-900">{money(selected.estimatedTotal, selected.currency)}</div></div><div className="flex gap-2">{selected.status === 'draft' && <button onClick={() => void submit(selected)} className="inline-flex items-center gap-2 rounded-md bg-slate-900 px-3 py-2 text-xs font-medium text-white"><Send className="h-3.5 w-3.5" /> Submit</button>}{selected.status === 'in_review' && selected.approvals?.some(stage => stage.status === 'pending') && <><button onClick={() => void decideApproval(selected, 'reject')} className="rounded-md border border-rose-200 px-3 py-2 text-xs font-medium text-rose-700">Reject</button><button onClick={() => void decideApproval(selected, 'approve')} className="rounded-md bg-emerald-700 px-3 py-2 text-xs font-medium text-white">Approve current stage</button></>}</div></div>
           </> : <div className="flex min-h-[300px] flex-col items-center justify-center text-center"><ClipboardList className="h-8 w-8 text-slate-300" /><div className="mt-3 text-sm font-medium text-slate-700">Select a requisition</div><p className="mt-1 max-w-xs text-xs text-slate-400">Review request details, line items and lifecycle status here.</p></div>}
         </div>
       </div>
